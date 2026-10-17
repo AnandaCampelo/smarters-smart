@@ -1,80 +1,197 @@
-# Smart Operations - Sistema de Execução de Manufatura (MES)
+# Gestão de Produção | Odoo e MySQL
 
-Este repositório contém o software desenvolvido para o Projeto Intermediário da disciplina de Smart Operations. O sistema atua como uma camada MES (Manufacturing Execution System), integrando o ERP Odoo (nível 4) com o chão de fábrica simulado (nível 2/1) através de uma base de dados MySQL.
+Aplicação desktop em Python para consultar ordens de produção no Odoo, gravar as ordens no MySQL e acompanhar, pela interface gráfica, o estado das ordens de trabalho e a contagem de peças aprovadas e refugadas.
 
-## 1. Instruções de Instalação e Dependências
+## 1. Requisitos
 
-O software foi desenvolvido em Python e requer bibliotecas específicas para a comunicação via API JSON-2 com o Odoo e ligação via ODBC com o MySQL.
+- Python 3.10 ou superior.
+- MySQL acessível pela máquina onde a aplicação será executada, com o esquema e as tabelas descritas neste documento.
+- Instância Odoo acessível pela rede, com uma chave de API autorizada a consultar e atualizar os modelos utilizados.
+- Tkinter, incluído na maioria das instalações de Python. Em algumas distribuições Linux, instale também o pacote do sistema `python3-tk`.
 
-**Pré-requisitos do Sistema:**
-* Python 3.8 ou superior.
-* Driver ODBC MySQL 32 bits instalado no sistema operativo.
-* LabVIEW Runtime 2018 SP1 (necessário para a execução da fábrica virtual).
+## 2. Instalação
 
-**Instalação das Bibliotecas Python:**
-Execute o seguinte comando no terminal para instalar as dependências necessárias:
+Na pasta onde estão `main.py` e `requirements.txt`, crie um ambiente virtual e instale as dependências:
 
-`pip install requests mysql-connector-python python-dotenv`
+```bash
+python -m venv .venv
+```
 
-* **requests**: Utilizada para efetuar as chamadas HTTP (POST) à API externa JSON-2 do Odoo.
-* **mysql-connector-python**: Utilizada para estabelecer a ligação e executar comandos SQL na base de dados do chão de fábrica.
-* **python-dotenv**: Utilizada para carregar as variáveis de ambiente (credenciais da API e da base de dados) a partir de um ficheiro `.env` seguro, evitando a exposição de passwords no código fonte.
+**Windows:**
 
-As bibliotecas `os`, `sys`, `json`, `re` e `time` fazem parte da biblioteca padrão do Python e não requerem instalação adicional.
+```powershell
+.venv\Scripts\activate
+python -m pip install -r requirements.txt
+```
 
----
+**Linux/macOS:**
 
-## 2. Modelagem da Base de Dados MySQL (Chão de Fábrica)
+```bash
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
 
-A base de dados MySQL atua como a interface direta para o simulador da fábrica (SkateFactory SIMU). As tabelas abaixo representam a infraestrutura e o registo de qualidade da produção.
+As bibliotecas externas declaradas em `requirements.txt` são:
 
-### Tabelas de Infraestrutura e Qualidade
+| Biblioteca | Uso |
+|---|---|
+| `requests` | Chamadas HTTP à API JSON-2 do Odoo. |
+| `mysql-connector-python` | Conexão e consultas ao MySQL. |
+| `python-dotenv` | Carregamento das configurações do arquivo `.env`. |
 
-| Tabela | Campo | Tipo | Descrição |
-| :--- | :--- | :--- | :--- |
-| **fabrica** | `cod` | VARCHAR(10) | Código identificador da fábrica (ex: `smt_001`). |
-| | `nome` | VARCHAR(20) | Nome da fábrica (ex: `smarters-XXX`). |
-| **area** | `cod` | VARCHAR(10) | Código da área produtiva (ex: `manuf`). |
-| | `nome` | VARCHAR(20) | Nome descritivo da área (ex: `manufatura`). |
-| | `fabrica_cod` | VARCHAR(10) | Chave estrangeira para a tabela `fabrica`. |
-| **maquina** | `cod` | VARCHAR(10) | Código do centro de trabalho (ex: `TR10`, `CU10`, `MT10`, `ET10`). |
-| | `nome` | VARCHAR(20) | Nome da máquina (ex: `Torno Centur`, `Estacao Teste`). |
-| | `area_cod` | VARCHAR(10) | Chave estrangeira para a tabela `area`. |
-| **part** | `barcode` | VARCHAR(20) | Código de barras único da peça produzida. |
-| | `timestamp` | DATETIME | Registo temporal de quando a peça foi finalizada. |
-| | `status` | INT | Registo de qualidade da peça: `1` (aprovada) ou `0` (reprovada/refugo). |
-| | `wo_id` | INT | Chave estrangeira identificando a ordem de trabalho associada. |
+`tkinter`, `threading`, `queue`, `datetime`, `re` e os demais módulos usados na interface e no processamento fazem parte da biblioteca padrão do Python.
 
----
+```txt
+requests>=2.31,<3
+mysql-connector-python>=8.3,<10
+python-dotenv>=1.0,<2
+```
 
-## 3. Modelagem das Tabelas para Integração com o Odoo
+## 3. Configuração
 
-As tabelas **mo** (Manufacturing Order) e **wo** (Work Order) são o núcleo da sincronização bidirecional. O script Python recolhe as ordens no Odoo e insere-as nestas tabelas. O software da fábrica lê estas ordens, processa-as e atualiza os estados.
+Crie um arquivo `.env` na pasta de execução. Não compartilhe esse arquivo nem envie a chave de API ou a senha do banco ao repositório.
 
-### Tabelas de Ordens de Produção (Integração)
+```dotenv
+FILIAL=smart
+API_KEY=sua_chave_de_api_odoo
+host=seu_host_mysql
+user=seu_usuario_mysql
+password=sua_senha_mysql
+database=nome_do_banco
+POLL_SECONDS=5
+```
 
-| Tabela | Campo | Tipo | Descrição |
-| :--- | :--- | :--- | :--- |
-| **mo** | `id` | INT | ID único da Manufacturing Order proveniente do Odoo. |
-| | `prod_cod` | VARCHAR(10) | Código do produto final a ser fabricado. |
-| | `mp_cod` | VARCHAR(10) | Código da matéria-prima a ser consumida. |
-| | `quant` | INT | Quantidade total solicitada pela ordem de produção. |
-| | `due_date` | DATE | Data limite programada para a entrega da produção. |
-| | `status` | INT | Estado global da ordem de produção. |
-| **wo** | `id` | INT | ID único da Work Order proveniente do Odoo. |
-| | `mo_id` | INT | Chave estrangeira associando a WO à sua respetiva MO. |
-| | `maquina_cod` | VARCHAR(10) | Código da máquina/workcenter onde a operação será executada. |
-| | `quant` | INT | Quantidade de peças estipulada para esta operação específica. |
-| | `prod_cod` | VARCHAR(10) | Código do produto final. |
-| | `mp_cod` | VARCHAR(10) | Código da matéria-prima correspondente. |
-| | `start_time` | DATETIME | Preenchido automaticamente pela fábrica ao iniciar a operação. |
-| | `end_time` | DATETIME | Preenchido automaticamente pela fábrica ao concluir a operação. |
-| | `wo_status` | TINYINT | Controlador de estado vitalício da integração (ver fluxo abaixo). |
+Variáveis opcionais:
 
-### Fluxo de Estados (wo_status)
-O campo `wo_status` gere a automação e comunicação entre o script e a fábrica, seguindo a lógica estabelecida:
-* **0**: Work Order mapeada do Odoo e enviada/disponibilizada no MySQL. O simulador aguarda este estado para arrancar.
-* **1**: Work Order iniciada ativamente pela fábrica. Gatilho para o script executar `button_start` no Odoo.
-* **2**: Work Order assinalada como "Em Andamento" no Odoo.
-* **3**: Produção física finalizada pela fábrica. Gatilho para o script executar `button_finish` e `button_mark_done` no Odoo.
-* **4**: Produção totalmente concluída e sincronizada no ERP Odoo.
+| Variável | Padrão | Descrição |
+|---|---|---|
+| `ODOO_URL` | `https://edu-smarters-{FILIAL}.odoo.com` | URL base do Odoo. Informe-a se o ambiente tiver outro endereço. |
+| `ODOO_DB` | `edu-smarters-{FILIAL}` | Nome do banco Odoo enviado no cabeçalho da API. |
+| `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` | — | Alternativas em maiúsculas às variáveis MySQL `host`, `user`, `password`, `database`. Se os dois formatos forem definidos, o formato em minúsculas tem prioridade. |
+| `POLL_SECONDS` | `5` | Intervalo de atualização do monitoramento. O programa aplica o mínimo de 2 segundos. |
+
+Execute a aplicação com:
+
+```bash
+python main.py
+```
+
+## 4. Interface e funcionamento
+
+A janela exibe as ordens de trabalho encontradas no MySQL, com MO, máquina, produto, quantidade, status e contadores de peças aprovadas e refugadas. Os dados são atualizados em segundo plano, sem bloquear a interface.
+
+- **Buscar ordens no Odoo:** consulta MOs confirmadas com disponibilidade de componentes, obtém suas WOs e insere os registros no MySQL. A inserção usa `INSERT IGNORE`, portanto registros existentes não são atualizados por essa ação.
+- **Atualizar agora:** solicita uma leitura imediata do MySQL.
+- **Monitoramento periódico:** lê `wo` e `part`, atualiza os números mostrados e propaga ao Odoo as transições solicitadas pelo chão de fábrica.
+
+### Estados de WO observados pelo software
+
+| `wo_status` | Significado utilizado na interface | Ação de integração |
+|---:|---|---|
+| 0 | Aguardando | Nenhuma chamada de mudança de estado ao Odoo. |
+| 1 | Início solicitado | Chama `mrp.workorder.button_start`; se a chamada funcionar, grava status 2 no MySQL. |
+| 2 | Em produção | Continua exibindo os contadores de qualidade. |
+| 3 | Finalização solicitada | Registra refugos, atualiza `qty_producing`, finaliza a WO e, quando não restarem outras WOs pendentes da MO, marca a MO como concluída. Em seguida, grava status 4 no MySQL. |
+| 4 | Finalizada | Estado terminal para o monitoramento desta WO. |
+
+A aplicação interpreta `part.status = 1` como peça aprovada e `part.status = 0` como refugo. Outros valores não entram nesses dois contadores.
+
+## 5. Modelagem lógica do MySQL
+
+O modelo abaixo contém somente as colunas utilizadas ou inseridas pelo código. Os vínculos são **lógicos, inferidos das consultas e dos dados gravados**; confirme no banco se existem constraints `PRIMARY KEY` e `FOREIGN KEY` e quais são os tipos reais.
+
+```mermaid
+erDiagram
+    FABRICA ||--o{ AREA : possui
+    AREA ||--o{ MAQUINA : contem
+    MAQUINA ||--o{ WO : executa
+    MO ||--o{ WO : agrupa
+    WO ||--o{ PART : registra
+
+    FABRICA {
+        string cod "identificador observado"
+        string nome
+    }
+    AREA {
+        string cod "identificador observado"
+        string nome
+        string fabrica_cod "referencia logica"
+    }
+    MAQUINA {
+        string cod "identificador observado"
+        string nome
+        string area_cod "referencia logica"
+    }
+    MO {
+        int id "identificador odoo"
+        string prod_cod
+        string mp_cod
+        int quant
+        date due_date
+        int status
+    }
+    WO {
+        int id "identificador odoo"
+        int mo_id "referencia logica"
+        string maquina_cod "referencia logica"
+        int quant
+        string prod_cod
+        string mp_cod
+        int wo_status
+    }
+    PART {
+        int wo_id "referencia logica"
+        int status
+    }
+```
+
+### Campos observados por tabela
+
+| Tabela | Campos usados | Função no software |
+|---|---|---|
+| `fabrica` | `cod`, `nome` | Cadastro estático de fábrica. O notebook previa inserir `smt_001` e `smarters-smart`, mas essa rotina estava desativada (`has_run = True`). O `main.py` não cria nem popula esse cadastro. |
+| `area` | `cod`, `nome`, `fabrica_cod` | Cadastro estático da área de manufatura; também era inserido pela rotina de setup desativada no notebook. |
+| `maquina` | `cod`, `nome`, `area_cod` | Cadastro estático das máquinas `CU10`, `ET10`, `MT10` e `TR10`, conforme a rotina de setup do notebook. O código de integração espera encontrar máquinas correspondentes ao código de centro de trabalho do Odoo. |
+| `mo` | `id`, `prod_cod`, `mp_cod`, `quant`, `due_date`, `status` | Cabeçalho da ordem de produção. `id` é o ID da MO no Odoo. |
+| `wo` | `id`, `mo_id`, `maquina_cod`, `quant`, `prod_cod`, `mp_cod`, `wo_status` | Ordem de trabalho associada a uma MO e a uma máquina. `id` é o ID da WO no Odoo. |
+| `part` | `wo_id`, `status` | Registros de peças associados à WO; o software agrupa por status para obter os totais aprovados e refugados. O notebook e o `main.py` não mostram a definição completa dessa tabela. |
+
+**Observação sobre datas:** o código mapeia o campo Odoo `mrp.production.date_start` para a coluna MySQL `mo.due_date`, usando somente a parte `AAAA-MM-DD`. Confirme com o grupo se essa coluna deve realmente receber a data de início ou se o mapeamento precisa ser corrigido para a data planejada de entrega.
+
+### DDL a confirmar antes da implantação
+
+O código depende das tabelas `fabrica`, `area`, `maquina`, `mo`, `wo` e `part` já existirem. Antes de executar, confirme no DDL do projeto:
+
+1. Tipos, tamanhos e nulabilidade de cada coluna usada.
+2. Chaves primárias de `cod`/`id` e as chaves estrangeiras de `fabrica_cod`, `area_cod`, `mo_id`, `maquina_cod` e `wo_id`.
+3. Se `part` tem outras colunas obrigatórias ou triggers que precisam ser considerados pelo produtor de dados.
+4. A existência dos cadastros de fábrica, área e máquinas. A rotina de setup do notebook não é executada pelo `main.py`.
+
+## 6. Modelagem da integração com o Odoo
+
+O Odoo é acessado por chamadas HTTP ao endpoint JSON-2 no formato `/{model}/{method}`. A autenticação usa `API_KEY` como bearer token; o nome do banco é enviado em `X-Odoo-Database`.
+
+| Modelo Odoo | Campos lidos ou gravados | Uso |
+|---|---|---|
+| `mrp.workcenter` | Leitura: `id`, `code` | Monta o mapa entre o ID do centro de trabalho no Odoo e o código da máquina no MySQL. |
+| `mrp.production` | Leitura: `id`, `name`, `state`, `product_id`, `product_qty`, `date_start`, `move_raw_ids`, `workorder_ids`, `components_availability_state`, `qty_producing`. | Localiza MOs confirmadas e disponíveis; extrai produto, quantidade, data, matérias-primas e WOs. Na finalização grava `qty_producing`; no fim do fluxo chama `button_mark_done`. Para registrar refugo, consulta `product_id`. |
+| `mrp.workorder` | Leitura: `id`, `name`, `workcenter_id`, `state`, `qty_production`. | Obtém as WOs da MO e os dados necessários para despachar ao MySQL. Na execução chama `button_start` ou `button_finish`. |
+| `stock.move` | Leitura: `id`, `product_id` | Consulta os movimentos de matéria-prima da MO e extrai o código do primeiro produto encontrado. |
+| `stock.scrap` | Criação de `production_id`, `product_id`, `scrap_qty`; validação do registro criado. | Registra e valida o refugo no Odoo quando a WO chega ao estado 3 com refugos. |
+
+### Mapeamento de identificadores
+
+- MO: `mrp.production.id` → `mo.id` e `wo.mo_id`.
+- WO: `mrp.workorder.id` → `wo.id`.
+- Máquina: `mrp.workcenter.code` → `wo.maquina_cod`.
+- Produto final e matéria-prima: nomes dos produtos do Odoo são convertidos em códigos pelo texto entre colchetes, quando disponível; o código é limitado a 10 caracteres.
+- Quantidade da MO: `mrp.production.product_qty` → `mo.quant`.
+- Quantidade da WO: `mrp.workorder.qty_production` → `wo.quant`, com fallback para a quantidade da MO.
+
+O código não mantém uma cópia integral dos registros Odoo no MySQL: ele grava os identificadores e os campos necessários à gestão da produção e consulta o Odoo novamente para executar transições e registrar refugo.
+
+## 7. Permissões e operação
+
+A chave Odoo precisa ter acesso de leitura aos modelos e campos consultados, além das permissões necessárias para executar `button_start`, `button_finish`, `write`, criar/validar `stock.scrap` e `button_mark_done`. O usuário MySQL precisa ler `wo`, `mo` e `part`; inserir em `mo` e `wo`; e atualizar `wo.wo_status`.
+
+As chamadas de finalização alteram dados de produção e estoque no Odoo. Teste primeiro com uma base de homologação e confirme o mapeamento de códigos, permissões, status e regras de refugo com o grupo responsável pelo banco e pela instância Odoo.
