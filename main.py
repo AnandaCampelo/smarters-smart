@@ -163,6 +163,11 @@ def despachar_mo_para_mysql(mo: dict[str, Any]) -> None:
         for wo in mo["wos"]:
             if not wo["maquina_cod"]:
                 continue
+                
+            # Adicionado: Ignora WOs que ainda não estão prontas para iniciar (ex: Teste à espera da Montagem)
+            if wo.get("state") != "ready":
+                continue
+                
             cur.execute(
                 "INSERT IGNORE INTO wo (id, mo_id, maquina_cod, quant, prod_cod, mp_cod, wo_status) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s)",
@@ -180,16 +185,29 @@ def despachar_mo_para_mysql(mo: dict[str, Any]) -> None:
 def registrar_refugo_odoo(mo_id: int, qtd_refugo: int) -> None:
     if qtd_refugo <= 0:
         return
+        
+    # Adicionado: product_uom_id no fields da pesquisa
     mo = call_json2("mrp.production", "search_read",
-                    domain=[["id", "=", mo_id]], fields=["product_id"])
+                    domain=[["id", "=", mo_id]], fields=["product_id", "product_uom_id"])
     if not mo:
         raise IntegrationError(f"MO {mo_id} não encontrada no Odoo para registrar refugo.")
+        
     product = mo[0].get("product_id")
+    uom = mo[0].get("product_uom_id") # Captura da unidade de medida
+    
     if not product:
         raise IntegrationError(f"MO {mo_id} não possui produto associado.")
+    if not uom:
+        raise IntegrationError(f"MO {mo_id} não possui unidade de medida associada.")
+        
+    # Adicionado: product_uom_id nos argumentos de criação
     result = call_json2("stock.scrap", "create", args=[{
-        "production_id": mo_id, "product_id": product[0], "scrap_qty": float(qtd_refugo),
+        "production_id": mo_id, 
+        "product_id": product[0], 
+        "product_uom_id": uom[0], 
+        "scrap_qty": float(qtd_refugo),
     }])
+    
     scrap_id = result[0] if isinstance(result, list) else result
     call_json2("stock.scrap", "action_validate", ids=[scrap_id])
 
@@ -230,13 +248,19 @@ def processar_status(wo: dict[str, Any]) -> str | None:
         call_json2("mrp.workorder", "button_start", ids=[wo["wo_id"]])
         atualizar_wo_status(wo["wo_id"], 2)
         return f"WO {wo['wo_id']} iniciada no Odoo."
+    
     if status == 3:
+        # 1. Registra a sucata
         if wo["refugos"]:
             registrar_refugo_odoo(wo["mo_id"], wo["refugos"])
-        call_json2("mrp.production", "write", [wo["mo_id"]],
-                   values={"qty_producing": wo["aprovadas"]})
+            
+        # 2. Informa à máquina a quantidade exata de peças boas produzidas
+        call_json2("mrp.workorder", "write", [wo["wo_id"]], values={"qty_producing": wo["aprovadas"]})
+        
+        # 3. Finaliza a etapa na máquina
         call_json2("mrp.workorder", "button_finish", ids=[wo["wo_id"]])
-        # A MO só é concluída quando as outras WOs dela também estiverem encerradas.
+        
+        # 4. Verifica se a MO inteira pode ser fechada
         conn = get_db_connection()
         try:
             cur = conn.cursor()
@@ -245,10 +269,19 @@ def processar_status(wo: dict[str, Any]) -> str | None:
             outras_pendentes = cur.fetchone()[0]
         finally:
             conn.close()
+            
         if not outras_pendentes:
-            call_json2("mrp.production", "button_mark_done", ids=[wo["mo_id"]])
+            # 5. Finaliza a MO pulando a janela de Backorder (skip_backorder = True)
+            call_json2(
+                "mrp.production", 
+                "button_mark_done", 
+                ids=[wo["mo_id"]], 
+                context={"skip_backorder": True}
+            )
+            
         atualizar_wo_status(wo["wo_id"], 4)
         return f"WO {wo['wo_id']} finalizada; qualidade sincronizada."
+        
     return None
 
 
