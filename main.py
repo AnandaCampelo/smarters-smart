@@ -201,12 +201,16 @@ def registrar_refugo_odoo(mo_id: int, qtd_refugo: int) -> None:
         raise IntegrationError(f"MO {mo_id} não possui unidade de medida associada.")
         
     # Adicionado: product_uom_id nos argumentos de criação
-    result = call_json2("stock.scrap", "create", args=[{
-        "production_id": mo_id, 
-        "product_id": product[0], 
-        "product_uom_id": uom[0], 
-        "scrap_qty": float(qtd_refugo),
-    }])
+    result = call_json2(
+        "stock.scrap",
+        "create",
+        vals_list=[{
+            "production_id": mo_id,
+            "product_id": product[0],
+            "product_uom_id": uom[0],
+            "scrap_qty": float(qtd_refugo),
+        }],
+    )
     
     scrap_id = result[0] if isinstance(result, list) else result
     call_json2("stock.scrap", "action_validate", ids=[scrap_id])
@@ -255,7 +259,7 @@ def processar_status(wo: dict[str, Any]) -> str | None:
             registrar_refugo_odoo(wo["mo_id"], wo["refugos"])
             
         # 2. Informa à máquina a quantidade exata de peças boas produzidas
-        call_json2("mrp.workorder", "write", [wo["wo_id"]], values={"qty_producing": wo["aprovadas"]})
+        call_json2("mrp.workorder", "write", ids=[wo["wo_id"]], vals={"qty_producing": wo["aprovadas"]})
         
         # 3. Finaliza a etapa na máquina
         call_json2("mrp.workorder", "button_finish", ids=[wo["wo_id"]])
