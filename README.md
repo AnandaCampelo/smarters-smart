@@ -1,197 +1,211 @@
-# Gestão de Produção | Odoo e MySQL
+# Smarters Smart — Gestão e monitoramento da produção
 
-Aplicação desktop em Python para consultar ordens de produção no Odoo, gravar as ordens no MySQL e acompanhar, pela interface gráfica, o estado das ordens de trabalho e a contagem de peças aprovadas e refugadas.
+Aplicação desktop em Python que integra o **Odoo**, o **MySQL** e a **Fábrica Simulada v2**. O painel despacha ordens de trabalho, acompanha a produção, confirma o consumo de componentes quando necessário e sincroniza o fechamento e a baixa de refugo com o Odoo. Também permite rastrear eventos e alarmes por máquina e ordem.
 
-## 1. Requisitos
+**MO** é a ordem de produção no Odoo. **WO** é a ordem de trabalho, ou seja, uma operação do roteiro de uma MO. Em comandos como `--mo 48`, use o **ID interno numérico** da coluna **Produção (MO)**, não o número da WO nem a referência do tipo `WH/MO/00047`.
 
-- Python 3.10 ou superior.
-- MySQL acessível pela máquina onde a aplicação será executada, com o esquema e as tabelas descritas neste documento.
-- Instância Odoo acessível pela rede, com uma chave de API autorizada a consultar e atualizar os modelos utilizados.
-- Tkinter, incluído na maioria das instalações de Python. Em algumas distribuições Linux, instale também o pacote do sistema `python3-tk`.
+## 1. Documentação do software
+
+### Componentes
+
+| Arquivo | Responsabilidade |
+| --- | --- |
+| `main.py` | Abre a interface, busca ordens no Odoo, despacha WOs, sincroniza estados e quantidades e coordena o fechamento. |
+| `consumo_odoo.py` | Confere a divergência de consumo, verifica o saldo do componente e aplica o ajuste após a confirmação do operador. |
+| `monitoramento.py` | Consulta a telemetria, os eventos e o refugo observado no MySQL. |
+| `diagnostico_mysql.py` | Confere o esquema e os dados do simulador em modo de leitura. É chamado por `main.py`. |
+| `validar_mo_smarters.py` | Verifica, sem alterar dados, o fechamento de uma MO de **uma única operação** nos dois sistemas. Coloque-o ao lado de `main.py`. |
+| `models/train_models.py` | Opcional. Diagnostica os dados históricos, treina os modelos temporais e oferece a função usada na aba Previsões. |
+| `models/comparar_refugo.py` | Opcional. Compara candidatos a modelo de refugo com separação por MO e por período. |
+
+### Abas e comandos do painel
+
+| Área | O que mostra ou faz |
+| --- | --- |
+| **Ordens de produção** | Identificadores da MO e da WO, máquina, produto, quantidade despachada, status, peças aprovadas e refugos observados. Selecione uma linha para ver a pendência ou erro daquela WO. |
+| **Máquinas** | Estado observado na última leitura, horário do MySQL, WO ativa e refugos observados durante a operação. Leituras antigas aparecem como **Sem leitura recente**. |
+| **Eventos** | Consulta o histórico do simulador. Escolha **Máquina** e **Período** e clique em **Aplicar filtros**. Exibe até 300 eventos recentes, com horário, tipo, descrição e, quando identificado, vínculo com a WO e a MO. |
+| **Previsões** | Exibe risco futuro quando há modelo compatível e telemetria suficiente. A previsão de refugo é experimental e fica desativada por padrão. |
+| **Buscar ordens no Odoo** | Busca as MOs confirmadas com componentes disponíveis. Despacha para o MySQL as WOs que estão prontas e cujas operações anteriores já terminaram. O botão busca as ordens elegíveis, independentemente da linha selecionada. |
+| **Atualizar agora** | Recarrega a lista de ordens do MySQL. A sincronização periódica roda em segundo plano. |
+| **Confirmar consumo…** | Permite informar o consumo real quando há uma proposta de conciliação para a WO selecionada. |
+
+Os eventos são associados à WO pela **máquina e pelo intervalo de execução**, no horário do MySQL. Se duas WOs puderem corresponder ao mesmo evento, o painel sinaliza a associação como ambígua. No filtro personalizado, use `AAAA-MM-DD` ou `AAAA-MM-DD HH:MM[:SS]`. Uma data sem hora no campo final inclui o dia inteiro; quando há hora, o limite final é exclusivo.
+
+### Fluxo de produção e fechamento
+
+1. O painel consulta a MO no Odoo e insere no MySQL as WOs liberadas. Em um roteiro com dependências, só libera a próxima operação após verificar as anteriores no Odoo. A quantidade da próxima WO é limitada pelas peças aprovadas das etapas que a abastecem.
+2. A fábrica simulada registra o andamento e a classificação das peças no MySQL. O painel sincroniza o início e, durante a produção, a quantidade aprovada com a WO no Odoo.
+3. Quando a fábrica solicita a finalização, o painel confere as contagens e conclui a WO no Odoo. Uma WO intermediária pode ser finalizada enquanto a MO permanece aberta para as demais operações.
+4. Na última operação, o painel fecha a MO, confere a produção bruta e registra ou reaproveita a baixa de sucata vinculada à WO. A última WO só é marcada como finalizada no MySQL depois das verificações do fechamento e do refugo.
+
+| `wo.wo_status` | Estado exibido | Tratamento |
+| ---: | --- | --- |
+| `0` | Aguardando | WO despachada, aguardando início na fábrica. |
+| `1` | Início solicitado | O painel inicia a WO no Odoo. Após confirmação, registra `2` no MySQL. |
+| `2` | Em produção | O painel acompanha a produção e sincroniza as peças aprovadas com o Odoo. |
+| `3` | Finalização solicitada | O painel tenta fechar o fluxo. Conforme a pendência, a interface pode mostrar **Confirmar consumo**, **Consumo confirmado** ou o erro no detalhe da linha. |
+| `4` | Finalizada | Sincronização daquela WO concluída. |
+
+`part.status = 1` indica peça aprovada e `part.status = 0` indica refugo. Na validação de uma MO de uma operação, a WO informa o total de aprovadas, a MO informa o total bruto processado, e a sucata registra as unidades refugadas.
+
+### Confirmação de consumo
+
+Se a WO mostrar **Confirmar consumo**, selecione a linha e clique em **Confirmar consumo…**. Confira o componente e digite a quantidade **realmente consumida**, incluindo o material utilizado nas peças refugadas. Por exemplo, 98 peças aprovadas e 2 refugadas correspondem a 100 unidades do componente **se** cada uma das 100 peças tiver consumido uma unidade.
+
+O ajuste pelo painel cobre uma MO com uma única operação, um componente sem rastreio, mesma unidade de medida e consumo de uma unidade de componente por peça, com o lote planejado todo processado. O painel verifica a proposta e o saldo antes de ajustar o Odoo. Se os dados mudarem ou a divergência não se enquadrar, consulte a mensagem da linha e confira os movimentos da MO no Odoo. Contagens acima da quantidade despachada bloqueiam o fechamento até que a divergência seja apurada.
 
 ## 2. Instalação
 
-Na pasta onde estão `main.py` e `requirements.txt`, crie um ambiente virtual e instale as dependências:
+### Pré-requisitos
 
-```bash
-python -m venv .venv
-```
+- **Python 3.10 ou superior**, com Tkinter disponível e terminal na pasta `smarters-smart`.
+- **Fábrica Simulada v2** instalada conforme o guia da disciplina, com o banco **MySQL** e os cadastros de fábrica, área e máquinas já preparados.
+- **Odoo do grupo** com acesso à API JSON-2, chave válida, produtos, listas de materiais e centros de trabalho configurados. O código do centro de trabalho no Odoo deve corresponder a um `maquina.cod` do MySQL.
+- O usuário MySQL deve conseguir consultar as tabelas, inserir em `mo` e `wo` e atualizar `wo.wo_status`. A chave do Odoo deve permitir consultar a manufatura e o estoque, iniciar e finalizar WOs, fechar MOs, ajustar consumo e criar e validar sucata.
 
-**Windows:**
+### Bibliotecas
+
+| Biblioteca | Necessária para | Finalidade |
+| --- | --- | --- |
+| `requests` | Painel e validação | Chamadas HTTP à API do Odoo. |
+| `mysql-connector-python` | Painel, diagnósticos e treino | Conexão com o MySQL. |
+| `python-dotenv` | Configuração | Leitura do arquivo `.env`. |
+| `tkinter` / `ttk` | Painel desktop | Interface gráfica. Faz parte da distribuição do Python com suporte a Tcl/Tk; não se instala via `pip`. |
+| `numpy`, `pandas`, `scikit-learn`, `joblib` | Previsões e treino, opcionais | Transformar telemetria, treinar ou executar modelos e gravar artefatos. |
+
+No **Windows PowerShell**, crie o ambiente virtual e instale as bibliotecas do projeto:
 
 ```powershell
-.venv\Scripts\activate
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
+python -m tkinter
 ```
 
-**Linux/macOS:**
+`python -m tkinter` deve abrir uma janela de teste; feche-a antes de abrir o painel. Em Linux ou macOS, use `python3 -m venv .venv` e `source .venv/bin/activate`, depois execute os dois últimos comandos. Se o Tkinter estiver ausente, habilite o suporte a Tcl/Tk na instalação do Python. Se o PowerShell não permitir a ativação, execute o interpretador do ambiente virtual diretamente:
 
-```bash
-source .venv/bin/activate
-python -m pip install -r requirements.txt
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe main.py
 ```
 
-As bibliotecas externas declaradas em `requirements.txt` são:
+Caso o pacote de atualização não inclua o `requirements.txt`, mantenha o da raiz do projeto. O conteúdo necessário para a operação básica é:
 
-| Biblioteca | Uso |
-|---|---|
-| `requests` | Chamadas HTTP à API JSON-2 do Odoo. |
-| `mysql-connector-python` | Conexão e consultas ao MySQL. |
-| `python-dotenv` | Carregamento das configurações do arquivo `.env`. |
-
-`tkinter`, `threading`, `queue`, `datetime`, `re` e os demais módulos usados na interface e no processamento fazem parte da biblioteca padrão do Python.
-
-```txt
+```text
 requests>=2.31,<3
 mysql-connector-python>=8.3,<10
 python-dotenv>=1.0,<2
 ```
 
-## 3. Configuração
+Para habilitar os módulos de previsão e treino, mantenha `models/train_models.py` na pasta do projeto e instale, no mesmo ambiente virtual:
 
-Crie um arquivo `.env` na pasta de execução. Não compartilhe esse arquivo nem envie a chave de API ou a senha do banco ao repositório.
+```powershell
+python -m pip install numpy pandas scikit-learn joblib
+```
+
+### Configuração
+
+Crie o arquivo **`.env` na mesma pasta de `main.py`**. Substitua os valores de exemplo pelos dados do grupo. Mantenha esse arquivo fora do repositório e do pacote de entrega.
 
 ```dotenv
 FILIAL=smart
-API_KEY=sua_chave_de_api_odoo
-host=seu_host_mysql
-user=seu_usuario_mysql
-password=sua_senha_mysql
-database=nome_do_banco
+API_KEY=chave_da_api_do_grupo
+DB_HOST=host_do_mysql
+DB_USER=usuario_do_mysql
+DB_PASSWORD=senha_do_mysql
+DB_NAME=banco_da_fabrica
 POLL_SECONDS=5
 ```
 
-Variáveis opcionais:
+| Variável | Comportamento |
+| --- | --- |
+| `FILIAL` | O padrão é `smart`. É usada para montar os valores padrão de `ODOO_URL` e `ODOO_DB`. |
+| `ODOO_URL` | Defina se a URL base do grupo não seguir `https://edu-smarters-{FILIAL}.odoo.com`. Use a URL sem `/json/2`. |
+| `ODOO_DB` | Defina se o banco do Odoo não seguir `edu-smarters-{FILIAL}`. É diferente do `DB_NAME` do MySQL. |
+| `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` | Configuração do MySQL. Se o `.env` antigo usar `host`, `user`, `password`, `database`, mantenha apenas um formato para evitar conflito. |
+| `POLL_SECONDS` | Intervalo entre ciclos, em segundos: padrão `5`, mínimo `2`. |
+| `SMARTERS_VALIDADE_LEITURA_SEGUNDOS` | Idade máxima de uma leitura recente na aba Máquinas. Padrão: `30`. |
+| `SMARTERS_MODELOS_DIR` | Pasta opcional dos modelos temporais. Padrão: `models/`. Caminhos relativos partem da raiz do projeto. |
+| `SMARTERS_REFUGO_EXPERIMENTAL` | Padrão `0`. Use `1` somente para exibir a previsão experimental quando o artefato estiver disponível. |
 
-| Variável | Padrão | Descrição |
-|---|---|---|
-| `ODOO_URL` | `https://edu-smarters-{FILIAL}.odoo.com` | URL base do Odoo. Informe-a se o ambiente tiver outro endereço. |
-| `ODOO_DB` | `edu-smarters-{FILIAL}` | Nome do banco Odoo enviado no cabeçalho da API. |
-| `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` | — | Alternativas em maiúsculas às variáveis MySQL `host`, `user`, `password`, `database`. Se os dois formatos forem definidos, o formato em minúsculas tem prioridade. |
-| `POLL_SECONDS` | `5` | Intervalo de atualização do monitoramento. O programa aplica o mínimo de 2 segundos. |
+## 3. Execução e verificação
 
-Execute a aplicação com:
+Execute os comandos na raiz do projeto, com o ambiente virtual aberto.
 
-```bash
-python main.py
+### Diagnosticar o banco antes de abrir o painel
+
+```powershell
+python main.py --diagnostico-mysql
 ```
 
-## 4. Interface e funcionamento
+A saída mostra o DDL real (`SHOW CREATE TABLE`), os resultados das verificações de colunas e relacionamentos e a cobertura dos dados do simulador. Esse modo só consulta o MySQL e não exige chave do Odoo.
 
-A janela exibe as ordens de trabalho encontradas no MySQL, com MO, máquina, produto, quantidade, status e contadores de peças aprovadas e refugadas. Os dados são atualizados em segundo plano, sem bloquear a interface.
+### Rodar um lote
 
-- **Buscar ordens no Odoo:** consulta MOs confirmadas com disponibilidade de componentes, obtém suas WOs e insere os registros no MySQL. A inserção usa `INSERT IGNORE`, portanto registros existentes não são atualizados por essa ação.
-- **Atualizar agora:** solicita uma leitura imediata do MySQL.
-- **Monitoramento periódico:** lê `wo` e `part`, atualiza os números mostrados e propaga ao Odoo as transições solicitadas pelo chão de fábrica.
+1. Confirme uma MO no Odoo com componentes disponíveis. Para um primeiro ensaio, use uma MO de roda ou truck com uma única operação.
+2. Inicie o painel com `python main.py`. Clique em **Buscar ordens no Odoo** para despachar. Deixe a Fábrica Simulada v2 em execução e acompanhe a WO no painel.
+3. Confira a atualização das contagens e, se houver um evento no período, verifique a aba **Eventos**. Se houver solicitação, confirme o consumo no painel.
+4. Aguarde o fechamento da MO e a baixa de refugo, quando houver. Mantenha uma única instância do painel por fábrica/Odoo para evitar tentativas concorrentes de sincronização.
 
-### Estados de WO observados pelo software
+### Validar o fechamento de uma ordem
 
-| `wo_status` | Significado utilizado na interface | Ação de integração |
-|---:|---|---|
-| 0 | Aguardando | Nenhuma chamada de mudança de estado ao Odoo. |
-| 1 | Início solicitado | Chama `mrp.workorder.button_start`; se a chamada funcionar, grava status 2 no MySQL. |
-| 2 | Em produção | Continua exibindo os contadores de qualidade. |
-| 3 | Finalização solicitada | Registra refugos, atualiza `qty_producing`, finaliza a WO e, quando não restarem outras WOs pendentes da MO, marca a MO como concluída. Em seguida, grava status 4 no MySQL. |
-| 4 | Finalizada | Estado terminal para o monitoramento desta WO. |
-
-A aplicação interpreta `part.status = 1` como peça aprovada e `part.status = 0` como refugo. Outros valores não entram nesses dois contadores.
-
-## 5. Modelagem lógica do MySQL
-
-O modelo abaixo contém somente as colunas utilizadas ou inseridas pelo código. Os vínculos são **lógicos, inferidos das consultas e dos dados gravados**; confirme no banco se existem constraints `PRIMARY KEY` e `FOREIGN KEY` e quais são os tipos reais.
-
-```mermaid
-erDiagram
-    FABRICA ||--o{ AREA : possui
-    AREA ||--o{ MAQUINA : contem
-    MAQUINA ||--o{ WO : executa
-    MO ||--o{ WO : agrupa
-    WO ||--o{ PART : registra
-
-    FABRICA {
-        string cod "identificador observado"
-        string nome
-    }
-    AREA {
-        string cod "identificador observado"
-        string nome
-        string fabrica_cod "referencia logica"
-    }
-    MAQUINA {
-        string cod "identificador observado"
-        string nome
-        string area_cod "referencia logica"
-    }
-    MO {
-        int id "identificador odoo"
-        string prod_cod
-        string mp_cod
-        int quant
-        date due_date
-        int status
-    }
-    WO {
-        int id "identificador odoo"
-        int mo_id "referencia logica"
-        string maquina_cod "referencia logica"
-        int quant
-        string prod_cod
-        string mp_cod
-        int wo_status
-    }
-    PART {
-        int wo_id "referencia logica"
-        int status
-    }
+```powershell
+python validar_mo_smarters.py --mo 48
 ```
 
-### Campos observados por tabela
+Troque `48` pelo ID interno da MO que quer validar. A consulta **não altera dados** e é destinada a uma MO com uma única WO. **Fechamento conferido** significa que MO e WO estão nos estados esperados, as contagens conferem e há uma única baixa validada se a produção registrou refugo, ou nenhuma se não houve refugo. Para ensaios com várias operações, confira as dependências e os estados de cada WO no painel e no Odoo.
 
-| Tabela | Campos usados | Função no software |
-|---|---|---|
-| `fabrica` | `cod`, `nome` | Cadastro estático de fábrica. O notebook previa inserir `smt_001` e `smarters-smart`, mas essa rotina estava desativada (`has_run = True`). O `main.py` não cria nem popula esse cadastro. |
-| `area` | `cod`, `nome`, `fabrica_cod` | Cadastro estático da área de manufatura; também era inserido pela rotina de setup desativada no notebook. |
-| `maquina` | `cod`, `nome`, `area_cod` | Cadastro estático das máquinas `CU10`, `ET10`, `MT10` e `TR10`, conforme a rotina de setup do notebook. O código de integração espera encontrar máquinas correspondentes ao código de centro de trabalho do Odoo. |
-| `mo` | `id`, `prod_cod`, `mp_cod`, `quant`, `due_date`, `status` | Cabeçalho da ordem de produção. `id` é o ID da MO no Odoo. |
-| `wo` | `id`, `mo_id`, `maquina_cod`, `quant`, `prod_cod`, `mp_cod`, `wo_status` | Ordem de trabalho associada a uma MO e a uma máquina. `id` é o ID da WO no Odoo. |
-| `part` | `wo_id`, `status` | Registros de peças associados à WO; o software agrupa por status para obter os totais aprovados e refugados. O notebook e o `main.py` não mostram a definição completa dessa tabela. |
+Para consultar horários, quantidade de peças, telemetria e eventos da máquina no intervalo de uma MO, use:
 
-**Observação sobre datas:** o código mapeia o campo Odoo `mrp.production.date_start` para a coluna MySQL `mo.due_date`, usando somente a parte `AAAA-MM-DD`. Confirme com o grupo se essa coluna deve realmente receber a data de início ou se o mapeamento precisa ser corrigido para a data planejada de entrega.
+```powershell
+python main.py --diagnostico-mysql --mo 48
+```
 
-### DDL a confirmar antes da implantação
+### Usar os modelos temporais (opcional)
 
-O código depende das tabelas `fabrica`, `area`, `maquina`, `mo`, `wo` e `part` já existirem. Antes de executar, confirme no DDL do projeto:
+A aba **Previsões** procura `modelo_alarme_temporal.joblib` e, se habilitado, `modelo_refugo_temporal.joblib` em `models/` ou em `SMARTERS_MODELOS_DIR`. O monitoramento das ordens, os eventos e o refugo **observado** funcionam sem esses artefatos. Os escores de previsão são informativos e não comandam a fábrica nem alteram o estoque.
 
-1. Tipos, tamanhos e nulabilidade de cada coluna usada.
-2. Chaves primárias de `cod`/`id` e as chaves estrangeiras de `fabrica_cod`, `area_cod`, `mo_id`, `maquina_cod` e `wo_id`.
-3. Se `part` tem outras colunas obrigatórias ou triggers que precisam ser considerados pelo produtor de dados.
-4. A existência dos cadastros de fábrica, área e máquinas. A rotina de setup do notebook não é executada pelo `main.py`.
+Se precisar treinar, primeiro diagnostique a cobertura dos dados. Para avaliar novos modelos sem sobrescrever os ativos, salve-os em uma pasta de candidatos:
 
-## 6. Modelagem da integração com o Odoo
+```powershell
+python -m models.train_models --diagnostico
+python -m models.train_models --saida models/candidatos
+```
 
-O Odoo é acessado por chamadas HTTP ao endpoint JSON-2 no formato `/{model}/{method}`. A autenticação usa `API_KEY` como bearer token; o nome do banco é enviado em `X-Odoo-Database`.
+O treino lê o histórico do MySQL e grava os artefatos localmente. Pode não salvar um modelo quando não há dados suficientes para treinamento e validação. Para comparar candidatos a refugo sem publicar artefatos, se `models/comparar_refugo.py` estiver instalado, use `python -m models.comparar_refugo`. Mantenha o refugo preditivo em modo experimental enquanto o teste não superar a referência por máquina.
 
-| Modelo Odoo | Campos lidos ou gravados | Uso |
-|---|---|---|
-| `mrp.workcenter` | Leitura: `id`, `code` | Monta o mapa entre o ID do centro de trabalho no Odoo e o código da máquina no MySQL. |
-| `mrp.production` | Leitura: `id`, `name`, `state`, `product_id`, `product_qty`, `date_start`, `move_raw_ids`, `workorder_ids`, `components_availability_state`, `qty_producing`. | Localiza MOs confirmadas e disponíveis; extrai produto, quantidade, data, matérias-primas e WOs. Na finalização grava `qty_producing`; no fim do fluxo chama `button_mark_done`. Para registrar refugo, consulta `product_id`. |
-| `mrp.workorder` | Leitura: `id`, `name`, `workcenter_id`, `state`, `qty_production`. | Obtém as WOs da MO e os dados necessários para despachar ao MySQL. Na execução chama `button_start` ou `button_finish`. |
-| `stock.move` | Leitura: `id`, `product_id` | Consulta os movimentos de matéria-prima da MO e extrai o código do primeiro produto encontrado. |
-| `stock.scrap` | Criação de `production_id`, `product_id`, `scrap_qty`; validação do registro criado. | Registra e valida o refugo no Odoo quando a WO chega ao estado 3 com refugos. |
+## 4. Modelagem das tabelas
 
-### Mapeamento de identificadores
+**Tabelas adicionais ao guia da Fábrica Simulada v2: nenhuma.** O software não cria tabelas nem executa migrações. Usa as tabelas de produção do Projeto 1 e as três tabelas de eventos e telemetria previstas para o Projeto 2: `log`, `log_type` e `process_data`. A confirmação de consumo usa os movimentos de estoque já existentes no Odoo e não requer tabela nova no MySQL.
 
-- MO: `mrp.production.id` → `mo.id` e `wo.mo_id`.
-- WO: `mrp.workorder.id` → `wo.id`.
-- Máquina: `mrp.workcenter.code` → `wo.maquina_cod`.
-- Produto final e matéria-prima: nomes dos produtos do Odoo são convertidos em códigos pelo texto entre colchetes, quando disponível; o código é limitado a 10 caracteres.
-- Quantidade da MO: `mrp.production.product_qty` → `mo.quant`.
-- Quantidade da WO: `mrp.workorder.qty_production` → `wo.quant`, com fallback para a quantidade da MO.
+| Tabela | Chave e campos usados | Vínculos e função |
+| --- | --- | --- |
+| `fabrica` | `cod` (PK), `nome` | Cadastro das fábricas. |
+| `area` | `cod` (PK), `nome`, `fabrica_cod` | `fabrica_cod` → `fabrica.cod`. |
+| `maquina` | `cod` (PK), `nome`, `area_cod` | `area_cod` → `area.cod`. `cod` corresponde ao código do centro de trabalho no Odoo. |
+| `mo` | `id` (PK), `prod_cod`, `mp_cod`, `quant`, `due_date`, `status` | Ordem de produção. `id` é o ID interno da MO do Odoo. |
+| `wo` | `id` (PK), `mo_id`, `maquina_cod`, `prod_cod`, `mp_cod`, `quant`, `wo_status`, `start_time`, `end_time` | `mo_id` → `mo.id`; `maquina_cod` → `maquina.cod`. `id` é o ID interno da WO do Odoo. |
+| `part` | `barcode` (PK), `wo_id`, `timestamp`, `status` | `wo_id` → `wo.id`. Peças registradas pela fábrica, com horário e classificação. |
+| `log_type` | `id` (PK), `type` | Catálogo de tipos de evento. |
+| `log` | `id` (PK), `timestamp`, `descricao`, `maquina_cod`, `log_type_id` | `maquina_cod` → `maquina.cod`; `log_type_id` → `log_type.id`. Histórico de eventos por máquina. |
+| `process_data` | `id` (PK), `timestamp`, `maquina_cod`, `cod_alarme` e leituras de sensores | `maquina_cod` → `maquina.cod`. Telemetria, incluindo temperatura, torque e corrente nos grupos `x`, `y`, `z` e `sp`, além de `pressao` e `vibr`. |
 
-O código não mantém uma cópia integral dos registros Odoo no MySQL: ele grava os identificadores e os campos necessários à gestão da produção e consulta o Odoo novamente para executar transições e registrar refugo.
+Os oito vínculos da tabela acima são conferidos pelo diagnóstico. Para tipos SQL, índices e regras de nulabilidade, use o DDL emitido por `python main.py --diagnostico-mysql`. As tabelas opcionais de manutenção e documentação do diagrama da disciplina não são necessárias para este software.
 
-## 7. Permissões e operação
+### Dados no Odoo
 
-A chave Odoo precisa ter acesso de leitura aos modelos e campos consultados, além das permissões necessárias para executar `button_start`, `button_finish`, `write`, criar/validar `stock.scrap` e `button_mark_done`. O usuário MySQL precisa ler `wo`, `mo` e `part`; inserir em `mo` e `wo`; e atualizar `wo.wo_status`.
+A integração usa a API JSON-2. `mrp.production` fornece as MOs; `mrp.workorder` fornece as operações, dependências e quantidades; `mrp.workcenter` fornece os códigos das máquinas. `stock.move`, `stock.move.line` e `stock.quant` sustentam as verificações de consumo e saldo. `stock.scrap` registra a baixa de refugo, com vínculo à MO, à WO e ao produto acabado. O painel usa esses modelos existentes no Odoo.
 
-As chamadas de finalização alteram dados de produção e estoque no Odoo. Teste primeiro com uma base de homologação e confirme o mapeamento de códigos, permissões, status e regras de refugo com o grupo responsável pelo banco e pela instância Odoo.
+## 5. Diagnóstico rápido
+
+| Sintoma | O que conferir |
+| --- | --- |
+| O painel não abre ou informa `ModuleNotFoundError` | Use o Python do ambiente virtual, confira a instalação das bibliotecas e execute `python -m tkinter`. |
+| Não conecta ao MySQL | Confira o `.env`, o endereço do servidor, a rede e as permissões. Rode o diagnóstico para localizar colunas ou vínculos ausentes. |
+| A MO não aparece no painel | Confira se está confirmada no Odoo, se há componentes disponíveis e se a WO está pronta com um centro de trabalho mapeado. Clique em **Buscar ordens no Odoo**. |
+| A MO está **A fechar** ou o teste não passa | Selecione a WO e leia o detalhe. Verifique se falta confirmar o consumo, se as contagens excedem o despachado ou se o Odoo retornou uma exigência para o fechamento. Depois repita o verificador. |
+| Máquina sem leitura recente ou Eventos vazio | Confira se a fábrica simulada está registrando dados no mesmo banco e se a máquina e o período dos filtros estão corretos. Uma execução normal pode não gerar eventos. |
+| Previsão indisponível | Confira as dependências opcionais, a pasta e o formato do artefato e a existência de telemetria recente. |
+
+**Referências do esquema:** guia de instalação da Fábrica Simulada v2 e diagrama *Modelagem ER das tabelas de integração com a fábrica* (Smart Operations — Descrição do Projeto Final, p. 23).
