@@ -172,23 +172,47 @@ def rotular_eventos(candidatos: pd.DataFrame, eventos: pd.Series) -> pd.DataFram
     return resultado
 
 
-def base_alarme(janelas: pd.DataFrame, cfg: Config) -> pd.DataFrame:
+def base_alarme(
+    janelas: pd.DataFrame, cfg: Config, auditoria: list[dict] | None = None,
+) -> pd.DataFrame:
     partes = []
-    for _, maquina in janelas.groupby("maquina_cod", sort=False):
+    for codigo, maquina in janelas.groupby("maquina_cod", sort=False):
         cod = maquina["cod_alarme"]
         ruptura = (
             cod.isna() | cod.shift().isna()
             | maquina["timestamp"].diff().gt(segundos(cfg.intervalo_maximo))
         )
+        detalhe = {
+            "Máquina": codigo,
+            "Leituras em alarme": int((cod.notna() & cod.ne(0)).sum()),
+            "Inícios 0→alarme": 0,
+            "Blocos que já começam em alarme": 0,
+            "Inícios com janela positiva": 0,
+            "Janelas positivas": 0,
+        }
         for _, bloco in maquina.groupby(ruptura.cumsum(), sort=False):
             cod = bloco["cod_alarme"]
             normal = cod.eq(0)
+            primeiro = cod.iloc[0]
+            if pd.notna(primeiro) and primeiro != 0:
+                detalhe["Blocos que já começam em alarme"] += 1
             inicio = cod.notna() & ~normal & cod.shift().eq(0)
+            detalhe["Inícios 0→alarme"] += int(inicio.sum())
             candidatos = bloco.loc[normal & bloco["suficiente"]].copy()
+            if candidatos.empty:
+                continue
             candidatos["alvo_ate"] = candidatos["timestamp"] + segundos(cfg.horizonte_alarme)
-            candidatos = candidatos[candidatos["alvo_ate"].le(bloco["timestamp"].iloc[-1])]
-            if not candidatos.empty:
-                partes.append(rotular_eventos(candidatos, bloco.loc[inicio, "timestamp"]))
+            rotulados = rotular_eventos(candidatos, bloco.loc[inicio, "timestamp"])
+            positivos = rotulados["alvo"].eq(1)
+            # Se vimos a transição, o rótulo positivo já está determinado. Só
+            # afirmamos um negativo se o período inteiro foi observado.
+            confirmado = positivos | rotulados["alvo_ate"].le(bloco["timestamp"].iloc[-1])
+            detalhe["Inícios com janela positiva"] += rotulados.loc[positivos, "evento_em"].nunique()
+            detalhe["Janelas positivas"] += int(positivos.sum())
+            if confirmado.any():
+                partes.append(rotulados.loc[confirmado])
+        if auditoria is not None:
+            auditoria.append(detalhe)
     return pd.concat(partes, ignore_index=True) if partes else pd.DataFrame()
 
 
@@ -477,7 +501,19 @@ def main() -> int:
     print(cadencia.groupby(dados["maquina_cod"]).median().to_string())
     print("Peças por status:", pecas["status"].value_counts(dropna=False).to_dict())
     janelas = calcular_janelas(dados, cfg)
-    alarmes = base_alarme(janelas, cfg)
+    bruto_alarme = pd.to_numeric(telemetria["cod_alarme"], errors="coerce")
+    auditoria_alarme = []
+    alarmes = base_alarme(janelas, cfg, auditoria_alarme)
+    print(
+        f"\nLinhas brutas com código de alarme diferente de zero: "
+        f"{int((bruto_alarme.notna() & bruto_alarme.ne(0)).sum())}"
+    )
+    print(
+        f"Alarmes por máquina após deduplicar máquina/horário; "
+        f"intervalo máximo entre leituras: {cfg.intervalo_maximo}s."
+    )
+    print(pd.DataFrame(auditoria_alarme).to_string(index=False))
+    print("Inícios com janela positiva = eventos distintos com histórico elegível antes do alarme.")
     refugos, auditoria = base_refugo(janelas, pecas, ordens, cfg)
     for item, n in auditoria.items():
         print(f"{item}: {n}")
