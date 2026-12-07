@@ -2,6 +2,10 @@
 
 Dependências: requests, mysql-connector-python, python-dotenv.
 Configure as variáveis no arquivo .env (veja a mensagem inicial da aplicação).
+Execute uma instância do painel por fábrica/Odoo. Use uma ordem nova na
+homologação; refugos antigos sem WO precisam de conciliação no Odoo.
+A WO informa as aprovadas; a MO registra o total bruto e a baixa de refugo
+deixa apenas as aprovadas no estoque.
 """
 from __future__ import annotations
 
@@ -9,10 +13,9 @@ import os
 import queue
 import re
 import threading
-import time
 import tkinter as tk
 from datetime import datetime
-from tkinter import messagebox, ttk
+from tkinter import ttk
 from typing import Any
 
 import mysql.connector
@@ -35,6 +38,16 @@ DB_CONFIG = {
 }
 POLL_SECONDS = max(2, int(os.getenv("POLL_SECONDS", "5")))
 HTTP_TIMEOUT = 30
+MO_ATIVAS = ("confirmed", "progress", "to_close")
+WO_TERMINAIS = {"done", "cancel"}
+CAMPOS_MO = [
+    "state", "workorder_ids", "qty_producing", "qty_produced", "product_qty",
+    "product_id", "product_uom_id", "company_id", "location_dest_id",
+]
+CAMPOS_WO = [
+    "state", "workcenter_id", "qty_production", "qty_produced",
+    "blocked_by_workorder_ids",
+]
 
 
 class IntegrationError(RuntimeError):
@@ -81,8 +94,16 @@ def call_json2(model: str, method: str, ids: list[int] | None = None,
         response.raise_for_status()
         return response.json()
     except requests.RequestException as exc:
-        detail = getattr(getattr(exc, "response", None), "text", "")
-        raise IntegrationError(f"Falha na API do Odoo ({model}.{method}): {detail or exc}") from exc
+        detail = str(exc)
+        if exc.response is not None:
+            try:
+                erro = exc.response.json()
+                if isinstance(erro, dict):
+                    detail = erro.get("message") or detail
+            except ValueError:
+                pass
+            detail = f"HTTP {exc.response.status_code}: {detail}"
+        raise IntegrationError(f"Falha na API do Odoo ({model}.{method}): {detail}") from exc
 
 
 def get_db_connection():
@@ -116,7 +137,7 @@ def buscar_mos_confirmadas(limite: int = 100) -> list[dict[str, Any]]:
     )
     resultado = []
     for mo in mos:
-        prod_cod = extrair_codigo(mo["product_id"][1]) if mo.get("product_id") else "DESC"
+        prod_cod = extrair_codigo(nome_relacional(mo.get("product_id"))) or "DESC"
         quant = int(mo.get("product_qty") or 0)
         raw_ids = mo.get("move_raw_ids") or []
         mp_cod = None
@@ -124,31 +145,74 @@ def buscar_mos_confirmadas(limite: int = 100) -> list[dict[str, Any]]:
             moves = call_json2("stock.move", "search_read",
                                domain=[["id", "in", raw_ids]], fields=["id", "product_id"])
             if moves and moves[0].get("product_id"):
-                mp_cod = extrair_codigo(moves[0]["product_id"][1])
-        wos = []
-        if mo.get("workorder_ids"):
-            records = call_json2(
-                "mrp.workorder", "search_read",
-                domain=[["id", "in", mo["workorder_ids"]]],
-                fields=["id", "name", "workcenter_id", "state", "qty_production"],
-            )
-            for wo in records:
-                wc = wo.get("workcenter_id")
-                wos.append({
-                    "wo_id": wo["id"], "name": wo.get("name", ""),
-                    "state": wo.get("state", ""),
-                    "maquina_cod": mapa_maquinas.get(wc[0]) if wc else None,
-                    "quant": int(wo.get("qty_production") or quant),
-                    "prod_cod": prod_cod, "mp_cod": mp_cod,
-                })
+                mp_cod = extrair_codigo(nome_relacional(moves[0]["product_id"]))
         start = mo.get("date_start") or ""
         resultado.append({
             "mo_id": mo["id"], "name": mo.get("name", ""),
             "prod_cod": prod_cod, "mp_cod": mp_cod, "quant": quant,
             "due_date": start.split(" ")[0] if start else None,
-            "status": 0, "wos": wos,
+            "status": 0,
+            "wos": wos_para_despacho(ler_roteiro(mo["workorder_ids"]), mapa_maquinas, quant),
         })
     return resultado
+
+
+def nome_relacional(valor: Any) -> str | None:
+    if isinstance(valor, (list, tuple)) and len(valor) > 1:
+        return valor[1]
+    if isinstance(valor, dict):
+        return valor.get("display_name")
+    return None
+
+
+def id_relacional(valor: Any) -> int | None:
+    if isinstance(valor, (list, tuple)):
+        valor = valor[0] if valor else None
+    elif isinstance(valor, dict):
+        valor = valor.get("id")
+    return valor if type(valor) is int and valor > 0 else None
+
+
+def ler_registro(modelo: str, id_registro: int, campos: list[str]) -> dict[str, Any]:
+    registros = call_json2(modelo, "read", ids=[id_registro], fields=campos)
+    if not registros or registros[0].get("id") != id_registro:
+        raise IntegrationError(f"{modelo} #{id_registro} não encontrado no Odoo.")
+    return registros[0]
+
+
+def ler_roteiro(ids: list[int]) -> dict[int, dict[str, Any]]:
+    if not ids:
+        return {}
+    wos = call_json2("mrp.workorder", "read", ids=ids, fields=CAMPOS_WO)
+    roteiro = {wo["id"]: wo for wo in wos}
+    if set(roteiro) != set(ids):
+        raise IntegrationError("Odoo não retornou todas as WOs da MO. Verifique o acesso ao roteiro.")
+    return roteiro
+
+
+def dependencias_concluidas(wo: dict[str, Any], roteiro: dict[int, dict[str, Any]]) -> bool:
+    return all(
+        roteiro.get(wo_id, {}).get("state") == "done"
+        for wo_id in wo["blocked_by_workorder_ids"]
+    )
+
+
+def wos_para_despacho(roteiro, mapa_maquinas, quant_mo):
+    prontas = []
+    for wo_id, wo in roteiro.items():
+        if wo["state"] != "ready" or not dependencias_concluidas(wo, roteiro):
+            continue
+        maquina_cod = mapa_maquinas.get(id_relacional(wo["workcenter_id"]))
+        if not maquina_cod:
+            raise IntegrationError(f"WO {wo_id}: centro de trabalho sem código de máquina no Odoo.")
+        quant = int(wo["qty_production"] or quant_mo)
+        # Uma etapa recebe no máximo as peças aprovadas nas etapas que a abastecem.
+        for anterior in wo["blocked_by_workorder_ids"]:
+            if roteiro[anterior]["state"] == "done":
+                quant = min(quant, int(roteiro[anterior]["qty_produced"]))
+        if quant > 0:
+            prontas.append({"wo_id": wo_id, "maquina_cod": maquina_cod, "quant": quant})
+    return prontas
 
 
 def despachar_mo_para_mysql(mo: dict[str, Any]) -> None:
@@ -161,18 +225,11 @@ def despachar_mo_para_mysql(mo: dict[str, Any]) -> None:
             (mo["mo_id"], mo["prod_cod"], mo["mp_cod"], mo["quant"], mo["due_date"], mo["status"]),
         )
         for wo in mo["wos"]:
-            if not wo["maquina_cod"]:
-                continue
-                
-            # Adicionado: Ignora WOs que ainda não estão prontas para iniciar (ex: Teste à espera da Montagem)
-            if wo.get("state") != "ready":
-                continue
-                
             cur.execute(
                 "INSERT IGNORE INTO wo (id, mo_id, maquina_cod, quant, prod_cod, mp_cod, wo_status) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s)",
                 (wo["wo_id"], mo["mo_id"], wo["maquina_cod"], wo["quant"],
-                 wo["prod_cod"], mo["mp_cod"], 0),
+                 mo["prod_cod"], mo["mp_cod"], 0),
             )
         conn.commit()
     except Exception:
@@ -182,38 +239,94 @@ def despachar_mo_para_mysql(mo: dict[str, Any]) -> None:
         conn.close()
 
 
-def registrar_refugo_odoo(mo_id: int, qtd_refugo: int) -> None:
-    if qtd_refugo <= 0:
+def buscar_mos_despachadas() -> dict[int, dict[str, Any]]:
+    with get_db_connection() as conn, conn.cursor(dictionary=True) as cur:
+        cur.execute("SELECT id AS mo_id, prod_cod, mp_cod, quant, due_date, status FROM mo")
+        return {mo["mo_id"]: mo for mo in cur.fetchall()}
+
+
+def despachar_wos_liberadas() -> list[str]:
+    locais = buscar_mos_despachadas()
+    if not locais:
+        return []
+    ids = list(locais)
+    mapa_maquinas = None
+    erros = []
+    for indice in range(0, len(ids), 100):
+        mos = call_json2(
+            "mrp.production", "search_read",
+            domain=[["id", "in", ids[indice:indice + 100]], ["state", "in", list(MO_ATIVAS)]],
+            fields=["id", "workorder_ids"],
+        )
+        for mo in mos:
+            mo_id = mo["id"]
+            try:
+                roteiro = ler_roteiro(mo["workorder_ids"])
+                if not any(wo["state"] == "ready" for wo in roteiro.values()):
+                    continue
+                if mapa_maquinas is None:
+                    mapa_maquinas = obter_mapa_maquinas()
+                local = locais[mo_id]
+                prontas = wos_para_despacho(roteiro, mapa_maquinas, local["quant"])
+                if prontas:
+                    despachar_mo_para_mysql({**local, "wos": prontas})
+            except Exception as exc:
+                erros.append(f"Falha no despacho da MO {mo_id}: {exc}")
+    return erros
+
+
+def registrar_refugo_odoo(mo: dict[str, Any], wo_id: int, quantidade: int) -> None:
+    """Só valida o refugo após a entrada da produção bruta no estoque."""
+    if quantidade <= 0:
         return
-        
-    # Adicionado: product_uom_id no fields da pesquisa
-    mo = call_json2("mrp.production", "search_read",
-                    domain=[["id", "=", mo_id]], fields=["product_id", "product_uom_id"])
-    if not mo:
-        raise IntegrationError(f"MO {mo_id} não encontrada no Odoo para registrar refugo.")
-        
-    product = mo[0].get("product_id")
-    uom = mo[0].get("product_uom_id") # Captura da unidade de medida
-    
-    if not product:
-        raise IntegrationError(f"MO {mo_id} não possui produto associado.")
-    if not uom:
-        raise IntegrationError(f"MO {mo_id} não possui unidade de medida associada.")
-        
-    # Adicionado: product_uom_id nos argumentos de criação
-    result = call_json2(
-        "stock.scrap",
-        "create",
-        vals_list=[{
-            "production_id": mo_id,
-            "product_id": product[0],
-            "product_uom_id": uom[0],
-            "scrap_qty": float(qtd_refugo),
-        }],
+
+    produto = id_relacional(mo["product_id"])
+    uom = id_relacional(mo["product_uom_id"])
+    empresa = id_relacional(mo["company_id"])
+    origem = id_relacional(mo["location_dest_id"])
+    if not all((produto, uom, empresa, origem)):
+        raise IntegrationError(f"MO {mo['id']}: faltam dados de estoque para registrar o refugo.")
+
+    dominio = [
+        ["production_id", "=", mo["id"]], ["workorder_id", "=", wo_id],
+        ["product_id", "=", produto],
+    ]
+    refugos = call_json2(
+        "stock.scrap", "search_read", domain=dominio,
+        fields=["id", "state", "scrap_qty"], limit=2,
     )
-    
-    scrap_id = result[0] if isinstance(result, list) else result
-    call_json2("stock.scrap", "action_validate", ids=[scrap_id])
+    if len(refugos) > 1:
+        raise IntegrationError(f"WO {wo_id}: há múltiplos refugos no Odoo. Concilie antes de continuar.")
+    if refugos:
+        refugo = refugos[0]
+        if refugo["scrap_qty"] != quantidade:
+            raise IntegrationError(f"WO {wo_id}: o refugo existente tem quantidade diferente da fábrica.")
+        if refugo["state"] == "done":
+            return
+        if refugo["state"] != "draft":
+            raise IntegrationError(f"WO {wo_id}: o refugo existente não está em estado válido para baixa.")
+        scrap_id = refugo["id"]
+    else:
+        resultado = call_json2(
+            "stock.scrap", "create",
+            vals_list=[{
+                "production_id": mo["id"], "workorder_id": wo_id,
+                "product_id": produto, "product_uom_id": uom,
+                "company_id": empresa, "location_id": origem,
+                "scrap_qty": float(quantidade),
+            }],
+        )
+        scrap_id = id_relacional(resultado)
+        if scrap_id is None:
+            raise IntegrationError(f"WO {wo_id}: Odoo não confirmou o ID do refugo.")
+
+    acao = call_json2("stock.scrap", "action_validate", ids=[scrap_id])
+    if ler_registro("stock.scrap", scrap_id, ["state"])["state"] != "done":
+        assistente = acao.get("res_model") if isinstance(acao, dict) else None
+        raise IntegrationError(
+            f"Refugo #{scrap_id} exige confirmação no Odoo"
+            + (f" ({assistente})." if assistente else ".")
+        )
 
 
 def ler_snapshot() -> list[dict[str, Any]]:
@@ -235,58 +348,153 @@ def ler_snapshot() -> list[dict[str, Any]]:
         conn.close()
 
 
-def atualizar_wo_status(wo_id: int, status: int) -> None:
-    conn = get_db_connection()
-    try:
-        cur = conn.cursor()
-        cur.execute("UPDATE wo SET wo_status = %s WHERE id = %s", (status, wo_id))
+def atualizar_wo_status(wo_id: int, anterior: int, atual: int) -> None:
+    with get_db_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "UPDATE wo SET wo_status = %s WHERE id = %s AND wo_status = %s",
+            (atual, wo_id, anterior),
+        )
         conn.commit()
-    finally:
-        conn.close()
 
 
-def processar_status(wo: dict[str, Any]) -> str | None:
-    """Propaga os estados 1/3 do chão de fábrica para o Odoo, com retry no próximo ciclo."""
-    status = wo["wo_status"]
-    if status == 1:
-        call_json2("mrp.workorder", "button_start", ids=[wo["wo_id"]])
-        atualizar_wo_status(wo["wo_id"], 2)
-        return f"WO {wo['wo_id']} iniciada no Odoo."
-    
-    if status == 3:
-        # 1. Registra a sucata
-        if wo["refugos"]:
-            registrar_refugo_odoo(wo["mo_id"], wo["refugos"])
-            
-        # 2. Informa à máquina a quantidade exata de peças boas produzidas
-        call_json2("mrp.workorder", "write", ids=[wo["wo_id"]], vals={"qty_producing": wo["aprovadas"]})
-        
-        # 3. Finaliza a etapa na máquina
-        call_json2("mrp.workorder", "button_finish", ids=[wo["wo_id"]])
-        
-        # 4. Verifica se a MO inteira pode ser fechada
-        conn = get_db_connection()
-        try:
-            cur = conn.cursor()
-            cur.execute("SELECT COUNT(*) FROM wo WHERE mo_id = %s AND id <> %s AND wo_status <> 4",
-                        (wo["mo_id"], wo["wo_id"]))
-            outras_pendentes = cur.fetchone()[0]
-        finally:
-            conn.close()
-            
-        if not outras_pendentes:
-            # 5. Finaliza a MO pulando a janela de Backorder (skip_backorder = True)
-            call_json2(
-                "mrp.production", 
-                "button_mark_done", 
-                ids=[wo["mo_id"]], 
-                context={"skip_backorder": True}
+def enviar_quantidade_wo(wo: dict[str, Any], remota: dict[str, Any]) -> bool:
+    quantidade = wo["aprovadas"]
+    if remota["qty_produced"] == quantidade:
+        return False
+    wo_id = wo["wo_id"]
+    call_json2("mrp.workorder", "write", ids=[wo_id], vals={"qty_produced": quantidade})
+    if ler_registro("mrp.workorder", wo_id, ["qty_produced"])["qty_produced"] != quantidade:
+        raise IntegrationError(f"WO {wo_id}: Odoo não confirmou a quantidade aprovada.")
+    return True
+
+
+def finalizar_mo(mo, roteiro, ordens_locais):
+    """Concilia a produção bruta da MO com as baixas por refugo."""
+    mo_id = mo["id"]
+    concluidas = {wo_id: wo for wo_id, wo in roteiro.items() if wo["state"] == "done"}
+    faltam = concluidas.keys() - ordens_locais.keys()
+    if faltam:
+        raise IntegrationError(f"MO {mo_id}: faltam os registros de produção das WOs {sorted(faltam)}.")
+    for wo_id, remota in concluidas.items():
+        local = ordens_locais[wo_id]
+        if local["wo_status"] not in (3, 4) or local["aprovadas"] != remota["qty_produced"]:
+            raise IntegrationError(f"MO {mo_id}: a quantidade da WO {wo_id} ainda não foi conciliada.")
+    predecessoras = {p for wo in concluidas.values() for p in wo["blocked_by_workorder_ids"]}
+    etapas_finais = concluidas.keys() - predecessoras
+    if len(etapas_finais) != 1:
+        raise IntegrationError(f"MO {mo_id}: é necessário um único ponto de saída de peças para fechar.")
+    aprovadas = ordens_locais[next(iter(etapas_finais))]["aprovadas"]
+    refugos = {wo_id: ordens_locais[wo_id]["refugos"] for wo_id in concluidas}
+    bruto = aprovadas + sum(refugos.values())
+    if not 0 < bruto <= mo["product_qty"]:
+        raise IntegrationError(f"MO {mo_id}: a produção reconciliada ({bruto}) está fora do planejado.")
+    if any(refugos.values()):
+        # Versões antigas podiam criar refugo vinculado só à MO. Não somar uma segunda baixa.
+        legado = call_json2(
+            "stock.scrap", "search_read",
+            domain=[
+                ["production_id", "=", mo_id], ["workorder_id", "=", False],
+                ["product_id", "=", id_relacional(mo["product_id"])],
+            ],
+            fields=["id"], limit=1,
+        )
+        if legado:
+            raise IntegrationError(
+                f"MO {mo_id}: concilie o refugo #{legado[0]['id']} existente sem WO antes de continuar."
             )
-            
-        atualizar_wo_status(wo["wo_id"], 4)
-        return f"WO {wo['wo_id']} finalizada; qualidade sincronizada."
-        
-    return None
+
+    if mo["state"] != "done":
+        # Entra o total fabricado; o refugo é baixado uma única vez, depois da entrada.
+        if mo["qty_producing"] != bruto:
+            call_json2("mrp.production", "write", ids=[mo_id], vals={"qty_producing": bruto})
+            if ler_registro("mrp.production", mo_id, ["qty_producing"])["qty_producing"] != bruto:
+                raise IntegrationError(f"MO {mo_id}: Odoo não confirmou a quantidade a produzir.")
+        acao = call_json2(
+            "mrp.production", "button_mark_done", ids=[mo_id], context={"skip_backorder": True}
+        )
+        mo = ler_registro("mrp.production", mo_id, CAMPOS_MO)
+        if mo["state"] != "done":
+            assistente = acao.get("res_model") if isinstance(acao, dict) else None
+            raise IntegrationError(
+                f"MO {mo_id}: fechamento não confirmado no Odoo"
+                + (f"; resolva o assistente {assistente}." if assistente else ".")
+            )
+    if mo["qty_produced"] != bruto:
+        raise IntegrationError(f"MO {mo_id}: produção bruta no Odoo difere de {bruto}; concilie antes da baixa.")
+    for wo_id, quantidade in refugos.items():
+        registrar_refugo_odoo(mo, wo_id, quantidade)
+    return aprovadas
+
+
+def processar_status(wo: dict[str, Any], ordens_locais: dict[int, dict[str, Any]]) -> str | None:
+    """Espelha as quantidades e só confirma transições observadas no Odoo."""
+    status = wo["wo_status"]
+    if status not in (1, 2, 3):
+        return None
+
+    wo_id, mo_id = wo["wo_id"], wo["mo_id"]
+    mo = ler_registro("mrp.production", mo_id, CAMPOS_MO)
+    roteiro = ler_roteiro(mo["workorder_ids"])
+    if wo_id not in roteiro or mo["state"] not in (*MO_ATIVAS, "done"):
+        raise IntegrationError(f"WO {wo_id}: não pertence a uma MO ativa ou em reconciliação.")
+    remota = roteiro[wo_id]
+    if status == 1:
+        if mo["state"] == "done" or not dependencias_concluidas(remota, roteiro):
+            raise IntegrationError(f"WO {wo_id}: início bloqueado pelo roteiro da MO {mo_id}.")
+        if remota["state"] != "progress":
+            if remota["state"] != "ready":
+                raise IntegrationError(f"WO {wo_id}: aguarde a conclusão das etapas anteriores no Odoo.")
+            call_json2("mrp.workorder", "button_start", ids=[wo_id])
+            if ler_registro("mrp.workorder", wo_id, ["state"])["state"] != "progress":
+                raise IntegrationError(f"WO {wo_id}: início não confirmado pelo Odoo.")
+        atualizar_wo_status(wo_id, 1, 2)
+        return f"WO {wo_id} iniciada no Odoo."
+
+    if wo["aprovadas"] < 0 or wo["refugos"] < 0 or wo["aprovadas"] + wo["refugos"] > wo["quant"]:
+        raise IntegrationError(f"WO {wo_id}: as contagens de peças estão fora da quantidade despachada.")
+    if status == 2:
+        if remota["state"] != "progress" or not dependencias_concluidas(remota, roteiro):
+            raise IntegrationError(f"WO {wo_id}: está em produção na fábrica, mas o roteiro no Odoo não permite avançar.")
+        if enviar_quantidade_wo(wo, remota):
+            return f"WO {wo_id}: {wo['aprovadas']} aprovadas sincronizadas em andamento."
+        return None
+
+    if any(etapa["state"] == "cancel" for etapa in roteiro.values()):
+        raise IntegrationError(f"MO {mo_id}: roteiro com etapa cancelada; revise o encerramento no Odoo.")
+    if remota["state"] != "done":
+        if (mo["state"] == "done" or remota["state"] != "progress"
+                or not dependencias_concluidas(remota, roteiro)):
+            raise IntegrationError(f"WO {wo_id}: o Odoo não confirma que a operação pode ser finalizada.")
+        total = wo["aprovadas"] + wo["refugos"]
+        if total <= 0:
+            raise IntegrationError(f"WO {wo_id}: aguardando o registro das peças da fábrica.")
+        if wo["aprovadas"] == 0:
+            # button_finish pode assumir a quantidade planejada se qty_produced for zero.
+            raise IntegrationError(f"WO {wo_id}: nenhuma peça aprovada; concilie a perda total no Odoo.")
+        # A quantidade em processamento orienta os componentes consumidos nesta etapa.
+        call_json2("mrp.workorder", "write", ids=[wo_id], vals={"qty_producing": total})
+        enviar_quantidade_wo(wo, remota)
+        call_json2("mrp.workorder", "button_finish", ids=[wo_id])
+        roteiro = ler_roteiro(mo["workorder_ids"])
+        remota = roteiro[wo_id]
+        if remota["state"] != "done":
+            raise IntegrationError(f"WO {wo_id}: finalização não confirmada pelo Odoo.")
+    if remota["qty_produced"] != wo["aprovadas"]:
+        raise IntegrationError(f"WO {wo_id}: a quantidade encerrada no Odoo difere da fábrica.")
+
+    if any(etapa["state"] not in WO_TERMINAIS for etapa in roteiro.values()):
+        atualizar_wo_status(wo_id, 3, 4)
+        return f"WO {wo_id} finalizada; MO {mo_id} segue aberta para as próximas etapas."
+
+    # Finalizar a WO pode mudar a quantidade da MO via o campo inverso.
+    mo = ler_registro("mrp.production", mo_id, CAMPOS_MO)
+    if set(mo["workorder_ids"]) != set(roteiro) or any(
+        etapa["state"] != "done" for etapa in roteiro.values()
+    ):
+        raise IntegrationError(f"MO {mo_id}: roteiro mudou durante o fechamento; sincronize novamente.")
+    aprovadas = finalizar_mo(mo, roteiro, ordens_locais)
+    atualizar_wo_status(wo_id, 3, 4)
+    return f"MO {mo_id} concluída no Odoo: {aprovadas} aprovadas, refugos conciliados."
 
 
 class ProductionApp(tk.Tk):
@@ -297,6 +505,7 @@ class ProductionApp(tk.Tk):
         self.minsize(850, 500)
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.stop_event = threading.Event()
+        self.sync_lock = threading.Lock()
         self.busy = False
         self.last_snapshot: list[dict[str, Any]] = []
         self._build_ui()
@@ -365,28 +574,36 @@ class ProductionApp(tk.Tk):
         def monitor() -> None:
             while not self.stop_event.is_set():
                 try:
-                    rows = ler_snapshot()
-                    messages = []
-                    for wo in rows:
+                    with self.sync_lock:
+                        rows = ler_snapshot()
+                        messages = []
+                        por_mo = {}
+                        for wo in rows:
+                            por_mo.setdefault(wo["mo_id"], {})[wo["wo_id"]] = wo
+                        for wo in rows:
+                            try:
+                                message = processar_status(wo, por_mo[wo["mo_id"]])
+                                if message:
+                                    messages.append(message)
+                            except Exception as exc:
+                                messages.append(f"Falha na WO {wo['wo_id']}: {exc}")
                         try:
-                            message = processar_status(wo)
-                            if message:
-                                messages.append(message)
+                            messages.extend(despachar_wos_liberadas())
                         except Exception as exc:
-                            messages.append(f"Falha na WO {wo['wo_id']}: {exc}")
-                    # Reconsulta para mostrar os status já propagados neste ciclo.
-                    rows = ler_snapshot()
+                            messages.append(f"Falha ao consultar as próximas WOs: {exc}")
+                        rows = ler_snapshot()
                     self.events.put(("snapshot", (rows, messages)))
                 except Exception as exc:
-                    self.events.put(("error", ("Monitoramento", str(exc))))
+                    self.events.put(("monitor_error", str(exc)))
                 self.stop_event.wait(POLL_SECONDS)
         threading.Thread(target=monitor, daemon=True).start()
 
     def _sync_orders(self) -> None:
         def sync():
-            mos = buscar_mos_confirmadas()
-            for mo in mos:
-                despachar_mo_para_mysql(mo)
+            with self.sync_lock:
+                mos = buscar_mos_confirmadas()
+                for mo in mos:
+                    despachar_mo_para_mysql(mo)
             return len(mos)
         self._run_worker("Buscando e sincronizando ordens…", sync)
 
@@ -414,6 +631,8 @@ class ProductionApp(tk.Tk):
                     else:
                         self.status_var.set(f"{value} ordens consultadas e sincronizadas no MySQL.")
                     self.clock_var.set(f"Atualizado {datetime.now().strftime('%H:%M:%S')}")
+                elif event == "monitor_error":
+                    self.status_var.set(f"Monitoramento: {data}")
                 elif event == "error":
                     label, detail = data
                     self.busy = False
