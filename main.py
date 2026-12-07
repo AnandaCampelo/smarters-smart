@@ -9,21 +9,29 @@ deixa apenas as aprovadas no estoque.
 """
 from __future__ import annotations
 
+import argparse
 import os
 import queue
 import re
+import sys
 import threading
 import tkinter as tk
 from time import monotonic
 from datetime import datetime, timedelta
 from pathlib import Path
-from tkinter import ttk
+from tkinter import messagebox, simpledialog, ttk
 from typing import Any
 
 import mysql.connector
 import requests
 from dotenv import load_dotenv
 from mysql.connector import Error as MySQLError
+
+from consumo_odoo import ConfirmacaoConsumoPendente, PropostaConsumo, aplicar_consumo, preparar_consumo
+from monitoramento import (
+    FiltroEventos, estado_observado, ler_eventos, ler_hora_mysql,
+    ler_maquinas_e_wos, refugo_observado,
+)
 
 RAIZ = Path(__file__).resolve().parent
 load_dotenv(RAIZ / ".env")
@@ -40,12 +48,14 @@ DB_CONFIG = {
     "connection_timeout": 10,
 }
 POLL_SECONDS = max(2, int(os.getenv("POLL_SECONDS", "5")))
+REFUGO_EXPERIMENTAL = os.getenv("SMARTERS_REFUGO_EXPERIMENTAL", "0") == "1"
+PERIODOS_EVENTOS = {"Última hora": 1, "Últimas 24 horas": 24, "Últimos 7 dias": 168, "Últimos 30 dias": 720}
 HTTP_TIMEOUT = 30
 MO_ATIVAS = ("confirmed", "progress", "to_close")
 WO_TERMINAIS = {"done", "cancel"}
 CAMPOS_MO = [
     "state", "workorder_ids", "qty_producing", "qty_produced", "product_qty",
-    "product_id", "product_uom_id", "company_id", "location_dest_id",
+    "product_id", "product_uom_id", "company_id", "location_dest_id", "move_raw_ids",
 ]
 CAMPOS_WO = [
     "state", "workcenter_id", "qty_production", "qty_produced",
@@ -371,7 +381,7 @@ def enviar_quantidade_wo(wo: dict[str, Any], remota: dict[str, Any]) -> bool:
     return True
 
 
-def finalizar_mo(mo, roteiro, ordens_locais):
+def finalizar_mo(mo, roteiro, ordens_locais, consumo_confirmado: PropostaConsumo | None = None):
     """Concilia a produção bruta da MO com as baixas por refugo."""
     mo_id = mo["id"]
     concluidas = {wo_id: wo for wo_id, wo in roteiro.items() if wo["state"] == "done"}
@@ -410,8 +420,21 @@ def finalizar_mo(mo, roteiro, ordens_locais):
         # Entra o total fabricado; o refugo é baixado uma única vez, depois da entrada.
         if mo["qty_producing"] != bruto:
             call_json2("mrp.production", "write", ids=[mo_id], vals={"qty_producing": bruto})
-            if ler_registro("mrp.production", mo_id, ["qty_producing"])["qty_producing"] != bruto:
+            mo = ler_registro("mrp.production", mo_id, CAMPOS_MO)
+            if mo["qty_producing"] != bruto:
                 raise IntegrationError(f"MO {mo_id}: Odoo não confirmou a quantidade a produzir.")
+
+        if len(roteiro) == 1 and any(refugos.values()) and bruto == mo["product_qty"]:
+            wo = ordens_locais[next(iter(etapas_finais))]
+            if bruto == wo["quant"] and aprovadas > 0:
+                proposta = preparar_consumo(
+                    mo, wo, chamar=call_json2, ler=ler_registro, id_relacional=id_relacional,
+                    nome_relacional=nome_relacional, extrair_codigo=extrair_codigo,
+                )
+                if proposta is not None:
+                    if proposta != consumo_confirmado:
+                        raise ConfirmacaoConsumoPendente(proposta)
+                    aplicar_consumo(proposta, chamar=call_json2, ler=ler_registro, id_relacional=id_relacional)
         acao = call_json2(
             "mrp.production", "button_mark_done", ids=[mo_id], context={"skip_backorder": True}
         )
@@ -429,7 +452,8 @@ def finalizar_mo(mo, roteiro, ordens_locais):
     return aprovadas
 
 
-def processar_status(wo: dict[str, Any], ordens_locais: dict[int, dict[str, Any]]) -> str | None:
+def processar_status(wo: dict[str, Any], ordens_locais: dict[int, dict[str, Any]],
+                    consumo_confirmado: PropostaConsumo | None = None) -> str | None:
     """Espelha as quantidades e só confirma transições observadas no Odoo."""
     status = wo["wo_status"]
     if status not in (1, 2, 3):
@@ -495,7 +519,7 @@ def processar_status(wo: dict[str, Any], ordens_locais: dict[int, dict[str, Any]
         etapa["state"] != "done" for etapa in roteiro.values()
     ):
         raise IntegrationError(f"MO {mo_id}: roteiro mudou durante o fechamento; sincronize novamente.")
-    aprovadas = finalizar_mo(mo, roteiro, ordens_locais)
+    aprovadas = finalizar_mo(mo, roteiro, ordens_locais, consumo_confirmado)
     atualizar_wo_status(wo_id, 3, 4)
     return f"MO {mo_id} concluída no Odoo: {aprovadas} aprovadas, refugos conciliados."
 
@@ -513,6 +537,8 @@ class Previsoes:
         modelos, avisos = {}, {}
         pasta = self.pasta or temporal.pasta_modelos()
         for alvo in self.ALVOS:
+            if alvo == "refugo" and not REFUGO_EXPERIMENTAL:
+                continue
             arquivo = pasta / f"modelo_{alvo}_temporal.joblib"
             try:
                 stat = arquivo.stat()
@@ -589,28 +615,11 @@ class Previsoes:
             ativa = por_wo.get(maquina, [])
             ultimo = amostras.iloc[-1] if not amostras.empty else None
             ref = ultimo["timestamp"] if ultimo is not None else None
-            cfg_padrao = temporal.Config()
-            validade_observacao = (
-                modelos["alarme"][1].intervalo_maximo if "alarme" in modelos
-                else cfg_padrao.intervalo_maximo
-            )
-            recente = ref is not None and (agora - ref).total_seconds() <= validade_observacao
-            codigo = ultimo["cod_alarme"] if recente else None
-            alarme_ativo = pd.notna(codigo) and codigo != 0
-            if not recente:
-                observado = "Sem leitura recente"
-            elif pd.isna(codigo):
-                observado = "Estado desconhecido"
-            elif alarme_ativo:
-                observado = f"Alarme ativo ({codigo:g})"
-            else:
-                observado = "Normal"
-
-            escores, alertas = {}, {}
+            escores = {}
+            alerta_alarme = False
             for alvo in self.ALVOS:
-                alertas[alvo] = False
-                if alvo == "alarme" and alarme_ativo:
-                    escores[alvo] = "Não se aplica: alarme ativo"
+                if alvo == "refugo" and not REFUGO_EXPERIMENTAL:
+                    escores[alvo] = "Desativada"
                     continue
                 if alvo == "refugo" and len(ativa) != 1:
                     escores[alvo] = "Sem WO ativa" if not ativa else "Mais de uma WO ativa"
@@ -623,14 +632,18 @@ class Previsoes:
                     res = temporal.prever_risco(
                         artefato, amostras, maquina, agora, ativa[0] if ativa else None
                     )
-                    escores[alvo], alertas[alvo] = formatar_previsao(res, agora)
+                    escores[alvo], alerta = formatar_previsao(res, agora)
+                    if alvo == "alarme":
+                        alerta_alarme = alerta
+                    if alvo == "refugo" and res["estado"] == "previsto":
+                        escores[alvo] = "Experimental: " + escores[alvo]
                     if artefato.get("validacao") == "provisoria" and res["estado"] == "previsto":
                         escores[alvo] = "Provisório: " + escores[alvo]
                 except Exception:
                     escores[alvo] = "Erro ao calcular previsão"
-            tag = "alarme" if alarme_ativo else "risco" if any(alertas.values()) else ""
+            tag = "risco" if alerta_alarme else ""
             valores = (
-                maquina, ", ".join(str(wo["wo_id"]) for wo in ativa) or "—", observado,
+                maquina, ", ".join(str(wo["wo_id"]) for wo in ativa) or "—",
                 escores["alarme"], escores["refugo"],
                 ref.strftime("%H:%M:%S") if ref is not None else "—",
             )
@@ -675,11 +688,19 @@ class ProductionApp(tk.Tk):
         self.sync_lock = threading.Lock()
         self.busy = False
         self.last_snapshot: list[dict[str, Any]] = []
+        self.pendencias_consumo: dict[int, PropostaConsumo] = {}
+        self.confirmacoes_consumo: dict[int, PropostaConsumo] = {}
+        self.confirmacoes_lock = threading.Lock()
+        self.falhas_wo: dict[int, str] = {}
         self.ultima_previsao = None
+        self.ultima_observacao = None
+        self.atualizar_observacoes = threading.Event()
+        self.filtro_eventos = FiltroEventos()
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(150, self._drain_events)
         self.after(500, self._start_monitor)
+        self.after(500, self._start_observacoes)
         self.after(500, self._start_previsoes)
 
     def _build_ui(self) -> None:
@@ -708,36 +729,55 @@ class ProductionApp(tk.Tk):
         abas = ttk.Notebook(root)
         abas.pack(fill="both", expand=True)
         producao = ttk.Frame(abas, padding=6)
+        maquinas = ttk.Frame(abas, padding=6)
+        eventos = ttk.Frame(abas, padding=6)
         previsoes = ttk.Frame(abas, padding=6)
         abas.add(producao, text="Ordens de produção")
-        abas.add(previsoes, text="Alertas de alarme e refugo")
-        self.tree = ttk.Treeview(producao, columns=columns, show="headings", selectmode="browse")
+        abas.add(maquinas, text="Máquinas")
+        abas.add(eventos, text="Eventos")
+        abas.add(previsoes, text="Previsões")
+        acoes = ttk.Frame(producao)
+        acoes.pack(fill="x", pady=(0, 6))
+        self.confirmar_consumo_button = ttk.Button(acoes, text="Confirmar consumo…", command=self._confirmar_consumo)
+        self.confirmar_consumo_button.state(["disabled"])
+        self.confirmar_consumo_button.pack(side="right", padx=(10, 0))
+        self.detalhe_wo_var = tk.StringVar(value="Selecione uma ordem para ver o detalhe da sincronização.")
+        detalhe = ttk.Label(acoes, textvariable=self.detalhe_wo_var, wraplength=650, justify="left")
+        detalhe.pack(side="left", fill="x", expand=True)
+        acoes.bind("<Configure>", lambda event: detalhe.configure(wraplength=max(200, event.width - 165)))
+        painel_ordens = ttk.Frame(producao)
+        painel_ordens.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(painel_ordens, columns=columns, show="headings", selectmode="browse")
         headings = {"wo": "Ordem (WO)", "mo": "Produção (MO)", "machine": "Máquina",
                     "product": "Produto", "qty": "Quantidade", "status": "Status",
-                    "approved": "Aprovadas", "scrap": "Refugos"}
+                    "approved": "Aprovadas", "scrap": "Refugos observados"}
         widths = {"wo": 120, "mo": 125, "machine": 120, "product": 120,
-                  "qty": 100, "status": 190, "approved": 100, "scrap": 90}
+                  "qty": 100, "status": 190, "approved": 100, "scrap": 135}
         for col in columns:
             self.tree.heading(col, text=headings[col])
             self.tree.column(col, width=widths[col], anchor="center")
-        scroll = ttk.Scrollbar(producao, orient="vertical", command=self.tree.yview)
+        scroll = ttk.Scrollbar(painel_ordens, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         self.tree.tag_configure("error", foreground="#b42318")
+        self.tree.tag_configure("consumo", background="#FEF0C7", foreground="#7A2E0E")
+        self.tree.bind("<<TreeviewSelect>>", self._mostrar_detalhe_wo)
+        self._montar_maquinas(maquinas)
+        self._montar_eventos(eventos)
         ttk.Label(
             previsoes,
-            text="Alarme: risco por máquina. Refugo: risco na WO ativa, até o horário exibido ou o fim da WO.",
+            text="Risco futuro por máquina. Consulte a aba Máquinas para o estado e os refugos observados.",
             padding=(0, 4), wraplength=800,
         ).pack(anchor="w")
         self.previsao_status = tk.StringVar(value="Lendo telemetria e modelos…")
         ttk.Label(previsoes, textvariable=self.previsao_status, padding=(0, 4), wraplength=800).pack(anchor="w")
         tabela = ttk.Frame(previsoes)
         tabela.pack(fill="both", expand=True)
-        self.riscos = ttk.Treeview(tabela, columns=("maq", "wo", "estado", "alarme", "refugo", "hora"), show="headings", selectmode="none")
+        self.riscos = ttk.Treeview(tabela, columns=("maq", "wo", "alarme", "refugo", "hora"), show="headings", selectmode="none")
         for indice, (titulo, largura) in enumerate(zip(
-            ("Máquina", "WO ativa", "Alarme observado", "Previsão de alarme", "Previsão de refugo", "Leitura"),
-            (90, 110, 150, 235, 235, 90),
+            ("Máquina", "WO ativa", "Previsão de alarme", "Refugo (experimental)", "Leitura"),
+            (95, 115, 260, 310, 95),
         )):
             coluna = self.riscos["columns"][indice]
             self.riscos.heading(coluna, text=titulo)
@@ -746,7 +786,6 @@ class ProductionApp(tk.Tk):
         self.riscos.configure(yscrollcommand=scroll_risco.set)
         self.riscos.pack(side="left", fill="both", expand=True)
         scroll_risco.pack(side="right", fill="y")
-        self.riscos.tag_configure("alarme", background="#FEE4E2", foreground="#7A271A")
         self.riscos.tag_configure("risco", background="#FEF0C7", foreground="#7A2E0E")
         ttk.Label(
             previsoes, text="O percentual é o escore do modelo. O alerta não aciona a máquina.",
@@ -759,6 +798,95 @@ class ProductionApp(tk.Tk):
         ttk.Label(footer, textvariable=self.status_var, padding=(16, 8)).pack(side="left")
         self.clock_var = tk.StringVar(value="")
         ttk.Label(footer, textvariable=self.clock_var, padding=(16, 8)).pack(side="right")
+
+    @staticmethod
+    def _tabela_monitoramento(pai, colunas):
+        caixa = ttk.Frame(pai)
+        caixa.pack(fill="both", expand=True)
+        tabela = ttk.Treeview(caixa, columns=[col[0] for col in colunas], show="headings")
+        for nome, titulo, largura in colunas:
+            tabela.heading(nome, text=titulo)
+            tabela.column(nome, width=largura, minwidth=60,
+                          anchor="w" if nome == "descricao" else "center")
+        scroll = ttk.Scrollbar(caixa, orient="vertical", command=tabela.yview)
+        tabela.configure(yscrollcommand=scroll.set)
+        tabela.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        return tabela
+
+    def _montar_maquinas(self, pai):
+        ttk.Label(pai, text="Dados observados na fábrica. Cada WO ativa tem sua própria contagem de refugo.",
+                  padding=(0, 4)).pack(anchor="w")
+        self.maquinas_status = tk.StringVar(value="Lendo máquinas, telemetria e peças…")
+        ttk.Label(pai, textvariable=self.maquinas_status, wraplength=760, padding=(0, 4)).pack(anchor="w")
+        self.maquinas = self._tabela_monitoramento(pai, (
+            ("maquina", "Máquina", 98), ("estado", "Estado observado", 188),
+            ("mo", "MO", 76), ("wo", "WO ativa", 79),
+            ("refugos", "Refugos observados", 180), ("leitura", "Última leitura do MySQL", 183),
+        ))
+        self.maquinas.tag_configure("alarme", background="#FEE4E2", foreground="#7A271A")
+        self.maquinas.tag_configure("sem_leitura", foreground="#52606d")
+
+    def _montar_eventos(self, pai):
+        filtros = ttk.Frame(pai)
+        filtros.pack(fill="x", pady=(4, 4))
+        ttk.Label(filtros, text="Máquina").pack(side="left")
+        self.evento_maquina = ttk.Combobox(filtros, state="readonly", values=("Todas",), width=14)
+        self.evento_maquina.set("Todas")
+        self.evento_maquina.pack(side="left", padx=(6, 14))
+        ttk.Label(filtros, text="Período").pack(side="left")
+        self.evento_periodo = ttk.Combobox(
+            filtros, state="readonly", values=(*PERIODOS_EVENTOS, "Personalizado"), width=20,
+        )
+        self.evento_periodo.set("Últimas 24 horas")
+        self.evento_periodo.pack(side="left", padx=(6, 14))
+        self.evento_periodo.bind("<<ComboboxSelected>>", self._alternar_periodo_eventos)
+        ttk.Button(filtros, text="Aplicar filtros", command=self._aplicar_filtros_eventos).pack(side="left")
+
+        self.evento_personalizado = ttk.Frame(pai)
+        campos = []
+        for rotulo in ("De", "Até"):
+            ttk.Label(self.evento_personalizado, text=rotulo).pack(side="left")
+            campo = ttk.Entry(self.evento_personalizado, width=21)
+            campo.pack(side="left", padx=(6, 12))
+            campo.bind("<Return>", self._aplicar_filtros_eventos)
+            campos.append(campo)
+        self.evento_inicio, self.evento_fim = campos
+        ttk.Label(self.evento_personalizado, text="AAAA-MM-DD [HH:MM:SS] · horário do MySQL").pack(side="left")
+
+        self.eventos_status = tk.StringVar(value="Lendo eventos do simulador…")
+        self.eventos_status_label = ttk.Label(pai, textvariable=self.eventos_status, wraplength=760, padding=(0, 4))
+        self.eventos_status_label.pack(anchor="w")
+        self.eventos_filtro_erro = tk.StringVar()
+        ttk.Label(pai, textvariable=self.eventos_filtro_erro, foreground="#b42318", wraplength=760).pack(anchor="w")
+        self.historico = self._tabela_monitoramento(pai, (
+            ("hora", "Horário do MySQL", 156), ("maquina", "Máquina", 88), ("tipo", "Tipo", 115),
+            ("descricao", "Descrição", 270), ("wo", "WO", 110), ("mo", "MO", 65),
+        ))
+        ttk.Label(pai, text="A WO é associada se uma única ordem da máquina cobrir o horário do evento.",
+                  padding=(0, 4)).pack(anchor="w")
+
+    def _alternar_periodo_eventos(self, _evento=None):
+        if self.evento_periodo.get() == "Personalizado":
+            self.evento_personalizado.pack(fill="x", pady=(0, 4), before=self.eventos_status_label)
+        else:
+            self.evento_personalizado.pack_forget()
+
+    def _aplicar_filtros_eventos(self, _evento=None):
+        codigo = self.evento_maquina.get()
+        maquina = None if codigo == "Todas" else codigo
+        periodo = self.evento_periodo.get()
+        try:
+            filtro = (FiltroEventos.personalizado(maquina, self.evento_inicio.get(), self.evento_fim.get())
+                      if periodo == "Personalizado" else FiltroEventos(maquina, PERIODOS_EVENTOS[periodo]))
+        except ValueError as exc:
+            self.eventos_filtro_erro.set(f"Filtro não aplicado: {exc}")
+            return
+        self.eventos_filtro_erro.set("")
+        self.filtro_eventos = filtro
+        self.historico.delete(*self.historico.get_children())
+        self.eventos_status.set("Consultando o período selecionado…")
+        self.atualizar_observacoes.set()
 
     def _run_worker(self, label: str, func) -> None:
         if self.busy:
@@ -780,25 +908,72 @@ class ProductionApp(tk.Tk):
                     with self.sync_lock:
                         rows = ler_snapshot()
                         messages = []
+                        pendencias = {}
+                        falhas = {}
+                        with self.confirmacoes_lock:
+                            confirmacoes = self.confirmacoes_consumo.copy()
                         por_mo = {}
                         for wo in rows:
                             por_mo.setdefault(wo["mo_id"], {})[wo["wo_id"]] = wo
                         for wo in rows:
+                            wo_id = wo["wo_id"]
                             try:
-                                message = processar_status(wo, por_mo[wo["mo_id"]])
+                                message = processar_status(wo, por_mo[wo["mo_id"]], confirmacoes.get(wo_id))
                                 if message:
                                     messages.append(message)
+                            except ConfirmacaoConsumoPendente as exc:
+                                pendencias[wo_id] = exc.proposta
+                                with self.confirmacoes_lock:
+                                    if self.confirmacoes_consumo.get(wo_id) != exc.proposta:
+                                        self.confirmacoes_consumo.pop(wo_id, None)
                             except Exception as exc:
-                                messages.append(f"Falha na WO {wo['wo_id']}: {exc}")
+                                falhas[wo_id] = str(exc)
                         try:
                             messages.extend(despachar_wos_liberadas())
                         except Exception as exc:
                             messages.append(f"Falha ao consultar as próximas WOs: {exc}")
                         rows = ler_snapshot()
-                    self.events.put(("snapshot", (rows, messages)))
+                        wos_em_fechamento = {wo["wo_id"] for wo in rows if wo["wo_status"] == 3}
+                        with self.confirmacoes_lock:
+                            for wo_id in self.confirmacoes_consumo.keys() - wos_em_fechamento:
+                                self.confirmacoes_consumo.pop(wo_id)
+                    self.events.put(("snapshot", (rows, messages, pendencias, falhas)))
                 except Exception as exc:
                     self.events.put(("monitor_error", str(exc)))
                 self.stop_event.wait(POLL_SECONDS)
+        threading.Thread(target=monitor, daemon=True).start()
+
+    def _start_observacoes(self) -> None:
+        def monitor() -> None:
+            while not self.stop_event.is_set():
+                self.atualizar_observacoes.clear()
+                filtro = self.filtro_eventos
+                try:
+                    with get_db_connection() as conn, conn.cursor(dictionary=True) as cur:
+                        agora = ler_hora_mysql(cur)
+                        try:
+                            validade = int(os.getenv("SMARTERS_VALIDADE_LEITURA_SEGUNDOS", "30"))
+                            if validade <= 0:
+                                raise ValueError
+                        except ValueError:
+                            validade = 30
+                        try:
+                            maquinas, wos = ler_maquinas_e_wos(cur, agora)
+                        except Exception as exc:
+                            self.events.put(("observacoes_erro", str(exc)))
+                        else:
+                            self.events.put(("observacoes", (agora, validade, maquinas, wos, monotonic())))
+                        try:
+                            linhas, truncado = ler_eventos(cur, agora, filtro)
+                        except Exception as exc:
+                            self.events.put(("historico_erro", (filtro, str(exc))))
+                        else:
+                            self.events.put(("historico", (filtro, agora, linhas, truncado)))
+                except Exception as exc:
+                    self.events.put(("observacoes_erro", str(exc)))
+                    self.events.put(("historico_erro", (filtro, str(exc))))
+                self.atualizar_observacoes.wait(POLL_SECONDS)
+
         threading.Thread(target=monitor, daemon=True).start()
 
     def _start_previsoes(self) -> None:
@@ -827,15 +1002,70 @@ class ProductionApp(tk.Tk):
     def _request_refresh(self) -> None:
         self._run_worker("Atualizando painel…", ler_snapshot)
 
+    def _wo_selecionada(self) -> int | None:
+        selecao = self.tree.selection()
+        return int(selecao[0]) if selecao and self.tree.exists(selecao[0]) else None
+
+    def _mostrar_detalhe_wo(self, _event=None) -> None:
+        wo_id = self._wo_selecionada()
+        proposta = self.pendencias_consumo.get(wo_id)
+        with self.confirmacoes_lock:
+            confirmacao = self.confirmacoes_consumo.get(wo_id)
+        pode_confirmar = proposta is not None and proposta != confirmacao
+        self.confirmar_consumo_button.state(["!disabled"] if pode_confirmar else ["disabled"])
+        falha = self.falhas_wo.get(wo_id)
+        if falha:
+            detalhe = f"WO {wo_id}: {falha}"
+        elif pode_confirmar:
+            detalhe = f"{proposta.resumo} Confirme o consumo real para continuar."
+        elif confirmacao:
+            detalhe = f"WO {wo_id}: consumo confirmado; aguardando o fechamento no Odoo."
+        elif wo_id is not None:
+            detalhe = f"WO {wo_id} selecionada."
+        else:
+            detalhe = "Selecione uma ordem para ver o detalhe da sincronização."
+        self.detalhe_wo_var.set(detalhe)
+
+    def _confirmar_consumo(self) -> None:
+        wo_id = self._wo_selecionada()
+        proposta = self.pendencias_consumo.get(wo_id)
+        if proposta is None:
+            return
+        quantidade = simpledialog.askinteger(
+            "Confirmar consumo real",
+            f"{proposta.resumo}\n\n"
+            "Quantas unidades desse componente foram realmente consumidas?\n"
+            "A confirmação ajusta o estoque, retoma o fechamento e registra o refugo.",
+            parent=self, minvalue=1,
+        )
+        if quantidade is None:
+            return
+        if proposta != self.pendencias_consumo.get(wo_id):
+            messagebox.showwarning("Ordem atualizada", "Os dados mudaram. Revise a ordem antes de confirmar.", parent=self)
+            return
+        if quantidade != proposta.total:
+            messagebox.showwarning(
+                "Consumo diferente do previsto",
+                f"O consumo informado ({quantidade}) difere das {proposta.total} peças processadas. "
+                "Confira o consumo dessa ordem no Odoo.", parent=self,
+            )
+            return
+        with self.confirmacoes_lock:
+            self.confirmacoes_consumo[wo_id] = proposta
+        self._render(self.last_snapshot)
+
     def _drain_events(self) -> None:
         try:
             while True:
                 event, data = self.events.get_nowait()
                 if event == "snapshot":
-                    rows, messages = data
+                    rows, messages, self.pendencias_consumo, self.falhas_wo = data
                     self._render(rows)
-                    if messages:
-                        self.status_var.set(" · ".join(messages[-2:]))
+                    if self.pendencias_consumo or self.falhas_wo:
+                        self.status_var.set(f"{len(self.pendencias_consumo)} a confirmar · {len(self.falhas_wo)} falhas. "
+                                            "Selecione a WO para ver o motivo.")
+                    elif messages:
+                        self.status_var.set(messages[-1])
                     else:
                         self.status_var.set(f"Monitoramento ativo · {len(rows)} ordens · ciclo de {POLL_SECONDS}s")
                     self.clock_var.set(f"Atualizado {datetime.now().strftime('%H:%M:%S')}")
@@ -854,6 +1084,22 @@ class ProductionApp(tk.Tk):
                     for valores, tag in linhas:
                         self.riscos.insert("", "end", values=valores, tags=(tag,) if tag else ())
                     self.previsao_status.set(status)
+                elif event == "observacoes":
+                    agora, validade, maquinas, wos, self.ultima_observacao = data
+                    self._render_observacoes(agora, validade, maquinas, wos)
+                elif event == "observacoes_erro":
+                    self.ultima_observacao = None
+                    self.maquinas.delete(*self.maquinas.get_children())
+                    self.maquinas_status.set(f"Leituras da fábrica indisponíveis: {data}")
+                elif event == "historico":
+                    filtro, agora, linhas, truncado = data
+                    if filtro == self.filtro_eventos:
+                        self._render_eventos(agora, linhas, truncado)
+                elif event == "historico_erro":
+                    filtro, detalhe = data
+                    if filtro == self.filtro_eventos:
+                        self.historico.delete(*self.historico.get_children())
+                        self.eventos_status.set(f"Histórico indisponível: {detalhe}")
                 elif event == "monitor_error":
                     self.status_var.set(f"Monitoramento: {data}")
                 elif event == "error":
@@ -866,34 +1112,114 @@ class ProductionApp(tk.Tk):
             self.riscos.delete(*self.riscos.get_children())
             self.previsao_status.set("Sem atualização recente. Aguardando nova leitura do banco.")
             self.ultima_previsao = None
+        if self.ultima_observacao is not None and monotonic() - self.ultima_observacao > 2 * POLL_SECONDS + 1:
+            self.maquinas.delete(*self.maquinas.get_children())
+            self.maquinas_status.set("Sem atualização recente. Aguardando nova consulta ao MySQL.")
+            self.ultima_observacao = None
         self.after(150, self._drain_events)
+
+    def _render_observacoes(self, agora, validade, maquinas, wos):
+        self.maquinas.delete(*self.maquinas.get_children())
+        wos_por_maquina = {}
+        for wo in wos:
+            wos_por_maquina.setdefault(wo["maquina_cod"], []).append(wo)
+        self.evento_maquina.configure(values=("Todas", *(m["maquina_cod"] for m in maquinas)))
+        for maquina in maquinas:
+            codigo = maquina["maquina_cod"]
+            estado, tag = estado_observado(maquina, agora, validade)
+            leitura = maquina["leitura"]
+            for wo in wos_por_maquina.pop(codigo, [None]):
+                valores = (codigo, estado, wo["mo_id"] if wo else "—", wo["wo_id"] if wo else "—",
+                           refugo_observado(wo) if wo else "Sem WO ativa",
+                           leitura.strftime("%Y-%m-%d %H:%M:%S") if leitura else "—")
+                self.maquinas.insert("", "end", values=valores, tags=(tag,) if tag else ())
+        for codigo, sem_cadastro in wos_por_maquina.items():
+            for wo in sem_cadastro:
+                valores = (codigo or "—", "Máquina sem cadastro", wo["mo_id"], wo["wo_id"], refugo_observado(wo), "—")
+                self.maquinas.insert("", "end", values=valores, tags=("sem_leitura",))
+        self.maquinas_status.set(
+            f"MySQL: {agora:%H:%M:%S} · {len(maquinas)} máquinas · {len(wos)} WOs ativas · "
+            f"Leitura recente: até {validade}s."
+        )
+
+    def _render_eventos(self, agora, linhas, truncado):
+        existentes = self.historico.get_children()
+        selecao = self.historico.selection()
+        posicao = self.historico.yview()[0]
+        self.historico.delete(*existentes)
+        for linha in linhas:
+            tipo = linha["tipo"] or (f"Tipo #{linha['log_type_id']}" if linha["log_type_id"] is not None else "Sem tipo")
+            wo = "Ambígua" if linha["candidatas"] > 1 else linha["wo_id"] or "—"
+            self.historico.insert("", "end", iid=str(linha["id"]), values=(
+                linha["timestamp"].strftime("%Y-%m-%d %H:%M:%S"), linha["maquina_cod"] or "—",
+                tipo, linha["descricao"] or "—", wo, linha["mo_id"] or "—",
+            ))
+        if selecao and self.historico.exists(selecao[0]):
+            self.historico.selection_set(selecao[0])
+        if existentes:
+            self.historico.yview_moveto(posicao)
+        if not linhas:
+            resumo = "Nenhum evento registrado para os filtros aplicados."
+        elif truncado:
+            resumo = f"{len(linhas)} eventos mais recentes. Reduza o período para consultar os anteriores."
+        else:
+            resumo = f"{len(linhas)} eventos para os filtros aplicados."
+        self.eventos_status.set(f"MySQL: {agora:%H:%M:%S} · {resumo}")
 
     def _render(self, rows: list[dict[str, Any]]) -> None:
         self.last_snapshot = rows
         selected = self.tree.selection()
+        with self.confirmacoes_lock:
+            confirmadas = set(self.confirmacoes_consumo)
         for item in self.tree.get_children():
             self.tree.delete(item)
         descriptions = {0: "Aguardando", 1: "Início solicitado", 2: "Em produção",
                         3: "Finalização solicitada", 4: "Finalizada"}
         for wo in rows:
-            self.tree.insert("", "end", iid=str(wo["wo_id"]), values=(
+            wo_id = wo["wo_id"]
+            estado = descriptions.get(wo.get("wo_status"), str(wo.get("wo_status")))
+            tags = ()
+            if wo_id in self.falhas_wo:
+                tags = ("error",)
+            elif wo.get("wo_status") == 3 and wo_id in confirmadas:
+                estado = "Consumo confirmado"
+            elif wo.get("wo_status") == 3 and wo_id in self.pendencias_consumo:
+                estado = "Confirmar consumo"
+                tags = ("consumo",)
+            self.tree.insert("", "end", iid=str(wo_id), tags=tags, values=(
                 wo["wo_id"], wo["mo_id"], wo.get("maquina_cod") or "—",
                 wo.get("prod_cod") or "—", wo.get("quant") or 0,
-                descriptions.get(wo.get("wo_status"), str(wo.get("wo_status"))),
-                wo.get("aprovadas", 0), wo.get("refugos", 0),
+                estado, wo.get("aprovadas", 0), wo.get("refugos", 0),
             ))
         if selected and self.tree.exists(selected[0]):
             self.tree.selection_set(selected[0])
+        self._mostrar_detalhe_wo()
 
     def _on_close(self) -> None:
         self.stop_event.set()
+        self.atualizar_observacoes.set()
         self.destroy()
 
 
-def main() -> None:
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Painel de produção e diagnóstico da fábrica Smarters.")
+    parser.add_argument("--diagnostico-mysql", action="store_true", help="Confere esquema e registros sem abrir a interface.")
+    parser.add_argument("--mo", type=int, metavar="ID", help="Compara registros das WOs de uma MO no diagnóstico.")
+    args = parser.parse_args(argv)
+    if args.mo is not None and (not args.diagnostico_mysql or args.mo <= 0):
+        parser.error("--mo exige --diagnostico-mysql e um ID positivo.")
+    if args.diagnostico_mysql:
+        from diagnostico_mysql import executar_diagnostico
+
+        try:
+            return executar_diagnostico(get_db_connection, args.mo)
+        except (IntegrationError, MySQLError) as exc:
+            print(f"Diagnóstico indisponível: {exc}", file=sys.stderr)
+            return 1
     app = ProductionApp()
     app.mainloop()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
