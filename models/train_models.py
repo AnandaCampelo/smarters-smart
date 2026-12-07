@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from tempfile import NamedTemporaryFile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -25,6 +26,14 @@ from sklearn.impute import SimpleImputer
 from sklearn.metrics import average_precision_score, confusion_matrix, precision_score, recall_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import OneHotEncoder
+
+RAIZ = Path(__file__).resolve().parents[1]
+
+
+def pasta_modelos() -> Path:
+    configurada = os.getenv("SMARTERS_MODELOS_DIR")
+    return (RAIZ / Path(configurada).expanduser()).resolve() if configurada else RAIZ / "models"
+
 
 SENSORES = (
     "x_temp", "x_torque", "x_corrente", "y_temp", "y_torque", "y_corrente",
@@ -65,7 +74,7 @@ def carregar_historico() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     import mysql.connector
     from dotenv import load_dotenv
 
-    load_dotenv()
+    load_dotenv(RAIZ / ".env")
     db = {
         chave: os.getenv(chave) or os.getenv(alternativa)
         for chave, alternativa in (
@@ -81,13 +90,16 @@ def carregar_historico() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
             cur.execute(sql)
             return pd.DataFrame(cur.fetchall(), columns=cur.column_names)
 
-    with mysql.connector.connect(**db, connection_timeout=10) as conn:
-        conn.start_transaction(isolation_level="REPEATABLE READ", readonly=True, consistent_snapshot=True)
-        telemetria = consultar(
-            conn, f"SELECT id, timestamp, maquina_cod, cod_alarme, {', '.join(SENSORES)} FROM process_data",
-        )
-        pecas = consultar(conn, "SELECT wo_id, timestamp, status FROM part")
-        ordens = consultar(conn, "SELECT id AS wo_id, mo_id, maquina_cod, start_time, end_time FROM wo")
+    try:
+        with mysql.connector.connect(**db, connection_timeout=10) as conn:
+            conn.start_transaction(isolation_level="REPEATABLE READ", readonly=True, consistent_snapshot=True)
+            telemetria = consultar(
+                conn, f"SELECT id, timestamp, maquina_cod, cod_alarme, {', '.join(SENSORES)} FROM process_data",
+            )
+            pecas = consultar(conn, "SELECT wo_id, timestamp, status FROM part")
+            ordens = consultar(conn, "SELECT id AS wo_id, mo_id, maquina_cod, start_time, end_time FROM wo")
+    except mysql.connector.Error as exc:
+        raise RuntimeError(f"MySQL ({exc.errno}): {exc.msg}") from exc
     return telemetria, pecas, ordens
 
 
@@ -210,7 +222,12 @@ def base_refugo(janelas: pd.DataFrame, pecas: pd.DataFrame, ordens: pd.DataFrame
     por_wo = dict(tuple(pecas.groupby("wo_id", sort=False)))
     por_maquina = dict(tuple(janelas.groupby("maquina_cod", sort=False)))
     auditoria = {
+        "WOs sem horário inicial válido": int(ordens["start_time"].isna().sum()),
+        "WOs sem horário final válido": int(ordens["end_time"].isna().sum()),
         "WOs encerradas com intervalo válido": len(fechadas),
+        "WOs encerradas com duração menor ou igual à janela": int(
+            (fechadas["end_time"] - fechadas["start_time"]).le(segundos(cfg.janela)).sum()
+        ),
         "WOs encerradas com sobreposição": int(fechadas["wo_id"].isin(sobrepostas).sum()),
         "WOs sem registros de peça": 0,
         "WOs com timestamp ou status de peça inconsistente": 0,
@@ -266,18 +283,64 @@ def separar_tempo(base: pd.DataFrame, corte: pd.Timestamp):
     return treino, teste
 
 
-def treinar_alvo(alvo: str, base: pd.DataFrame, corte: pd.Timestamp, cfg: Config, saida: Path) -> bool:
+def escolher_corte(base: pd.DataFrame, preferido: pd.Timestamp) -> pd.Timestamp:
+    """Busca um corte posterior sem compartilhar janelas ou MOs entre os períodos."""
+    if base.empty or base["alvo"].nunique() < 2:
+        return preferido
+
+    if "mo_id" in base:
+        inicio_teste = base.groupby("mo_id")["janela_inicio"].transform("min")
+        fim_treino = base.groupby("mo_id")["alvo_ate"].transform("max")
+    else:
+        inicio_teste, fim_treino = base["janela_inicio"], base["alvo_ate"]
+    primeiro_corte = fim_treino.groupby(base["alvo"]).min().max() + pd.Timedelta(microseconds=1)
+    ultimo_corte = inicio_teste.groupby(base["alvo"]).max().min()
+    return min(max(preferido, primeiro_corte), ultimo_corte) if primeiro_corte <= ultimo_corte else preferido
+
+
+def salvar_modelo(artefato: dict, caminho: Path) -> None:
+    """Troca o modelo somente após gravar o novo arquivo completo."""
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=caminho.parent, suffix=".tmp", delete=False) as tmp:
+        temporario = Path(tmp.name)
+    try:
+        joblib.dump(artefato, temporario)
+        temporario.replace(caminho)
+    finally:
+        temporario.unlink(missing_ok=True)
+
+
+def treinar_alvo(
+    alvo: str, base: pd.DataFrame, corte: pd.Timestamp, cfg: Config, saida: Path,
+    permitir_sem_validacao: bool = False,
+) -> bool:
     if base.empty:
+        print("  Não há janelas elegíveis. Veja a cadência, lacunas e horários das WOs no diagnóstico.")
         return False
+    if base["alvo"].nunique() < 2:
+        print("  Só existe uma classe nas janelas elegíveis. Colete exemplos normais e com ocorrência.")
+        return False
+
     treino, teste = separar_tempo(base, corte)
     for nome, fatia in (("treino", treino), ("teste", teste)):
         eventos = fatia.loc[fatia["alvo"].eq(1), ["maquina_cod", "evento_em"]].drop_duplicates()
         print(f"  {nome}: {fatia['alvo'].value_counts().sort_index().to_dict()}; {len(eventos)} eventos positivos distintos")
-    if treino["alvo"].nunique() < 2 or teste["alvo"].nunique() < 2:
-        print("  Sem positivos e negativos nos dois períodos: colete mais histórico ou reveja o corte.")
-        return False
-    # Retira sensores totalmente ausentes durante o treino, sem olhar para o teste.
     numericas = [col for col in VARIAVEIS if treino[col].notna().any()]
+    maquinas = sorted(treino["maquina_cod"].unique())
+    teste = teste[teste["maquina_cod"].isin(maquinas) & teste[numericas].notna().any(axis=1)]
+    print(f"  Teste em máquinas com sinais conhecidos no treino: {len(teste)} janelas.")
+
+    validado = treino["alvo"].nunique() == 2 and teste["alvo"].nunique() == 2
+    if not validado:
+        print("  Não houve positivos e negativos nos dois períodos, com máquinas e sinais compatíveis.")
+        if not permitir_sem_validacao:
+            print("  Modelo não gerado. Colete mais dados, reveja --corte ou use --permitir-sem-validacao para demonstração.")
+            return False
+        print("  Treinando modelo PROVISÓRIO com toda a base, sem estimar desempenho fora da amostra.")
+        treino = base
+        numericas = [col for col in VARIAVEIS if treino[col].notna().any()]
+        maquinas = sorted(treino["maquina_cod"].unique())
+
     colunas = ["maquina_cod", *numericas]
     transformacao = ColumnTransformer([
         ("sinais", SimpleImputer(strategy="median"), numericas),
@@ -290,36 +353,30 @@ def treinar_alvo(alvo: str, base: pd.DataFrame, corte: pd.Timestamp, cfg: Config
         ),
     )
     modelo.fit(treino[colunas], treino["alvo"])
-    maquinas = sorted(treino["maquina_cod"].unique())
-    tem_sinal = teste[numericas].notna().any(axis=1)
-    teste = teste[teste["maquina_cod"].isin(maquinas) & tem_sinal]
-    print(f"  Cobertura do teste nas máquinas conhecidas com sinais compatíveis: {len(teste)} janelas")
-    if teste["alvo"].nunique() < 2:
-        print("  Teste sem as duas classes após a verificação de cobertura.")
-        return False
-    scores = modelo.predict_proba(teste[colunas])[:, 1]
     limiar = 0.5
-    previsto = scores >= limiar
-    y = teste["alvo"]
-    print(
-        f"  Precisão: {precision_score(y, previsto, zero_division=0):.3f} | "
-        f"Recall: {recall_score(y, previsto, zero_division=0):.3f} | "
-        f"Precisão média: {average_precision_score(y, scores):.3f} (base: {y.mean():.3f})"
-    )
-    print("  Matriz [negativo, positivo] por janela:", confusion_matrix(y, previsto, labels=[0, 1]).tolist())
-    acertos = teste.loc[previsto & y.eq(1), ["maquina_cod", "evento_em", "timestamp"]]
-    if not acertos.empty:
-        primeiro = acertos.groupby(["maquina_cod", "evento_em"], as_index=False)["timestamp"].min()
-        antecedencia = (primeiro["evento_em"] - primeiro["timestamp"]).dt.total_seconds()
-        print(f"  Eventos antecipados: {len(primeiro)}; antecedência mediana: {antecedencia.median():.1f}s")
+    if validado:
+        scores = modelo.predict_proba(teste[colunas])[:, 1]
+        previsto = scores >= limiar
+        y = teste["alvo"]
+        print(
+            f"  Precisão: {precision_score(y, previsto, zero_division=0):.3f} | "
+            f"Recall: {recall_score(y, previsto, zero_division=0):.3f} | "
+            f"Precisão média: {average_precision_score(y, scores):.3f} (base: {y.mean():.3f})"
+        )
+        print("  Matriz [negativo, positivo] por janela:", confusion_matrix(y, previsto, labels=[0, 1]).tolist())
+        acertos = teste.loc[previsto & y.eq(1), ["maquina_cod", "evento_em", "timestamp"]]
+        if not acertos.empty:
+            primeiro = acertos.groupby(["maquina_cod", "evento_em"], as_index=False)["timestamp"].min()
+            antecedencia = (primeiro["evento_em"] - primeiro["timestamp"]).dt.total_seconds()
+            print(f"  Eventos antecipados: {len(primeiro)}; antecedência mediana: {antecedencia.median():.1f}s")
     artefato = {
         "formato": 1, "alvo": alvo, "definicao": ALVOS[alvo], "config": asdict(cfg),
         "modelo": modelo, "colunas": colunas, "limiar": limiar, "maquinas": maquinas,
-        "corte_validacao": corte.isoformat(),
+        "validacao": "cronologica" if validado else "provisoria",
+        "corte_validacao": corte.isoformat() if validado else None,
     }
-    saida.mkdir(parents=True, exist_ok=True)
     arquivo = saida / f"modelo_{alvo}_temporal.joblib"
-    joblib.dump(artefato, arquivo)
+    salvar_modelo(artefato, arquivo)
     print(f"  Modelo salvo: {arquivo}")
     return True
 
@@ -395,17 +452,30 @@ def main() -> int:
     parser.add_argument("--intervalo-maximo", type=int, default=10)
     parser.add_argument("--amostras-minimas", type=int, default=3)
     parser.add_argument("--corte", help="Início do período de teste (padrão: 80%% da faixa de timestamps únicos).")
-    parser.add_argument("--saida", type=Path, default=Path("modelos_temporais"))
+    parser.add_argument("--saida", type=Path, help="Pasta de saída. Padrão: models/ dentro do projeto.")
+    parser.add_argument(
+        "--permitir-sem-validacao", action="store_true",
+        help="Se o teste cronológico for inviável, grava um modelo provisório quando houver as duas classes.",
+    )
     args = parser.parse_args()
     cfg = Config(args.janela, args.horizonte_alarme, args.horizonte_refugo, args.intervalo_maximo, args.amostras_minimas)
     telemetria, pecas, ordens = carregar_historico()
     dados = preparar_telemetria(telemetria)
+    saida = args.saida.expanduser().resolve() if args.saida else pasta_modelos()
+    print(f"Pasta dos modelos: {saida}")
     print(f"Telemetria válida: {len(dados)}/{len(telemetria)} | peças: {len(pecas)} | WOs: {len(ordens)}")
     if dados.empty:
+        print("Sem linhas utilizáveis em process_data. Verifique a coleta e os horários.")
         return 1
+    print("Telemetria por estado observado:")
+    estados = np.select(
+        [dados["cod_alarme"].isna(), dados["cod_alarme"].eq(0)], ["sem código", "normal"], default="alarme",
+    )
+    print(pd.crosstab(dados["maquina_cod"], estados).to_string())
     cadencia = dados.groupby("maquina_cod")["timestamp"].diff().dt.total_seconds()
     print("Intervalo mediano entre leituras, em segundos:")
     print(cadencia.groupby(dados["maquina_cod"]).median().to_string())
+    print("Peças por status:", pecas["status"].value_counts(dropna=False).to_dict())
     janelas = calcular_janelas(dados, cfg)
     alarmes = base_alarme(janelas, cfg)
     refugos, auditoria = base_refugo(janelas, pecas, ordens, cfg)
@@ -413,12 +483,19 @@ def main() -> int:
         print(f"{item}: {n}")
     tempos = dados["timestamp"].drop_duplicates().sort_values()
     corte = pd.Timestamp(args.corte) if args.corte else tempos.iloc[int((len(tempos) - 1) * 0.8)]
-    print(f"Corte cronológico: {corte}")
+    print(f"Corte cronológico inicial: {corte}")
     salvos = 0
     for alvo, base in (("alarme", alarmes), ("refugo", refugos)):
         print(f"\n{alvo.upper()}: {ALVOS[alvo]} Horizonte: {cfg.horizonte(alvo)}s.")
         print("Janelas por classe (0/1):", base["alvo"].value_counts().to_dict() if not base.empty else {})
-        if not args.diagnostico and treinar_alvo(alvo, base, corte, cfg, args.saida):
+        corte_alvo = corte if args.corte else escolher_corte(base, corte)
+        print(f"Corte cronológico de {alvo}: {corte_alvo}")
+        if args.diagnostico:
+            if not base.empty:
+                treino, teste = separar_tempo(base, corte_alvo)
+                print(f"  Treino por classe: {treino['alvo'].value_counts().to_dict()}")
+                print(f"  Teste por classe: {teste['alvo'].value_counts().to_dict()}")
+        elif treinar_alvo(alvo, base, corte_alvo, cfg, saida, args.permitir_sem_validacao):
             salvos += 1
     if not args.diagnostico and salvos < 2:
         print(f"{salvos}/2 novos modelos salvos. Nos alvos sem treino novo, nenhum artefato foi alterado.")
@@ -429,5 +506,5 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (ValueError, ImportError) as exc:
+    except (ValueError, ImportError, OSError, RuntimeError) as exc:
         sys.exit(f"Não foi possível executar: {exc}")

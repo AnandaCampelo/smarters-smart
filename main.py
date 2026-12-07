@@ -14,7 +14,9 @@ import queue
 import re
 import threading
 import tkinter as tk
-from datetime import datetime
+from time import monotonic
+from datetime import datetime, timedelta
+from pathlib import Path
 from tkinter import ttk
 from typing import Any
 
@@ -23,7 +25,8 @@ import requests
 from dotenv import load_dotenv
 from mysql.connector import Error as MySQLError
 
-load_dotenv()
+RAIZ = Path(__file__).resolve().parent
+load_dotenv(RAIZ / ".env")
 
 FILIAL = os.getenv("FILIAL", "smart")
 ODOO_URL = os.getenv("ODOO_URL", f"https://edu-smarters-{FILIAL}.odoo.com").rstrip("/")
@@ -497,6 +500,170 @@ def processar_status(wo: dict[str, Any], ordens_locais: dict[int, dict[str, Any]
     return f"MO {mo_id} concluída no Odoo: {aprovadas} aprovadas, refugos conciliados."
 
 
+class Previsoes:
+    """Consulta a fábrica sem depender do sincronismo com o Odoo."""
+
+    ALVOS = ("alarme", "refugo")
+
+    def __init__(self, pasta: Path | None = None):
+        self.pasta = pasta
+        self.cache = {}
+
+    def carregar_modelos(self, temporal, carregar):
+        modelos, avisos = {}, {}
+        pasta = self.pasta or temporal.pasta_modelos()
+        for alvo in self.ALVOS:
+            arquivo = pasta / f"modelo_{alvo}_temporal.joblib"
+            try:
+                stat = arquivo.stat()
+                versao = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+            except FileNotFoundError:
+                self.cache.pop(alvo, None)
+                avisos[alvo] = "Modelo não treinado"
+                continue
+            except OSError:
+                self.cache.pop(alvo, None)
+                avisos[alvo] = "Arquivo inacessível"
+                continue
+            cache = self.cache.get(alvo)
+            if cache is None or cache[0] != versao:
+                try:
+                    artefato = carregar(arquivo)
+                    if artefato["formato"] != 1 or artefato["alvo"] != alvo:
+                        raise ValueError("Artefato incompatível")
+                    cfg = temporal.Config(**artefato["config"])
+                    if not {"modelo", "limiar", "maquinas", "colunas"} <= artefato.keys():
+                        raise ValueError("Artefato incompleto")
+                    cache = (versao, artefato, cfg, None)
+                except Exception:
+                    cache = (versao, None, None, "Modelo inválido ou incompatível")
+                self.cache[alvo] = cache
+            if cache[3]:
+                avisos[alvo] = cache[3]
+            else:
+                modelos[alvo] = (cache[1], cache[2])
+        return modelos, avisos
+
+    @staticmethod
+    def ler_dados(sensores, segundos_de_historico):
+        with get_db_connection() as conn, conn.cursor(dictionary=True) as cur:
+            cur.execute("SELECT NOW(6) AS agora")
+            agora = cur.fetchone()["agora"]
+            cur.execute("SELECT cod FROM maquina ORDER BY cod")
+            maquinas = [linha["cod"] for linha in cur.fetchall()]
+            cur.execute("""
+                SELECT id AS wo_id, maquina_cod, start_time, wo_status
+                FROM wo WHERE wo_status = 2
+            """)
+            ordens = cur.fetchall()
+            campos = ["id", "timestamp", "maquina_cod", "cod_alarme", *sensores]
+            cur.execute(
+                f"SELECT {', '.join(campos)} FROM process_data "
+                "WHERE timestamp BETWEEN %s AND %s ORDER BY maquina_cod, timestamp, id",
+                (agora - timedelta(seconds=segundos_de_historico), agora),
+            )
+            return agora, maquinas, ordens, cur.fetchall(), campos
+
+    def coletar(self):
+        try:
+            import joblib
+            import pandas as pd
+            from models import train_models as temporal
+        except ImportError as exc:
+            return [], f"Previsões indisponíveis: instale as dependências ({exc.name})."
+
+        modelos, avisos = self.carregar_modelos(temporal, joblib.load)
+        max_historico = max(
+            [temporal.Config().intervalo_maximo]
+            + [cfg.janela + cfg.intervalo_maximo for _, cfg in modelos.values()]
+        )
+        agora, maquinas, ordens, leituras, campos = self.ler_dados(temporal.SENSORES, max_historico)
+        dados = temporal.preparar_telemetria(pd.DataFrame(leituras, columns=campos))
+        por_maquina = dict(tuple(dados.groupby("maquina_cod", sort=False)))
+        por_wo = {}
+        for wo in ordens:
+            por_wo.setdefault(wo["maquina_cod"], []).append(wo)
+        linhas = []
+        for maquina in dict.fromkeys([*maquinas, *por_wo, *por_maquina]):
+            amostras = por_maquina.get(maquina, dados.iloc[:0])
+            ativa = por_wo.get(maquina, [])
+            ultimo = amostras.iloc[-1] if not amostras.empty else None
+            ref = ultimo["timestamp"] if ultimo is not None else None
+            cfg_padrao = temporal.Config()
+            validade_observacao = (
+                modelos["alarme"][1].intervalo_maximo if "alarme" in modelos
+                else cfg_padrao.intervalo_maximo
+            )
+            recente = ref is not None and (agora - ref).total_seconds() <= validade_observacao
+            codigo = ultimo["cod_alarme"] if recente else None
+            alarme_ativo = pd.notna(codigo) and codigo != 0
+            if not recente:
+                observado = "Sem leitura recente"
+            elif pd.isna(codigo):
+                observado = "Estado desconhecido"
+            elif alarme_ativo:
+                observado = f"Alarme ativo ({codigo:g})"
+            else:
+                observado = "Normal"
+
+            escores, alertas = {}, {}
+            for alvo in self.ALVOS:
+                alertas[alvo] = False
+                if alvo == "alarme" and alarme_ativo:
+                    escores[alvo] = "Não se aplica: alarme ativo"
+                    continue
+                if alvo == "refugo" and len(ativa) != 1:
+                    escores[alvo] = "Sem WO ativa" if not ativa else "Mais de uma WO ativa"
+                    continue
+                if alvo not in modelos:
+                    escores[alvo] = avisos[alvo]
+                    continue
+                artefato, _ = modelos[alvo]
+                try:
+                    res = temporal.prever_risco(
+                        artefato, amostras, maquina, agora, ativa[0] if ativa else None
+                    )
+                    escores[alvo], alertas[alvo] = formatar_previsao(res, agora)
+                    if artefato.get("validacao") == "provisoria" and res["estado"] == "previsto":
+                        escores[alvo] = "Provisório: " + escores[alvo]
+                except Exception:
+                    escores[alvo] = "Erro ao calcular previsão"
+            tag = "alarme" if alarme_ativo else "risco" if any(alertas.values()) else ""
+            valores = (
+                maquina, ", ".join(str(wo["wo_id"]) for wo in ativa) or "—", observado,
+                escores["alarme"], escores["refugo"],
+                ref.strftime("%H:%M:%S") if ref is not None else "—",
+            )
+            linhas.append((valores, tag))
+        provisores = [alvo for alvo, (modelo, _) in modelos.items() if modelo.get("validacao") == "provisoria"]
+        for alvo in provisores:
+            avisos[alvo] = "modelo provisório, sem teste cronológico"
+        resumo = "  ·  ".join(f"{alvo.capitalize()}: {msg}" for alvo, msg in avisos.items())
+        if any(msg == "Modelo não treinado" for msg in avisos.values()):
+            resumo += f" · Pasta: {self.pasta or temporal.pasta_modelos()}"
+        return linhas, resumo or f"Previsões atualizadas às {agora:%H:%M:%S} (horário do banco)."
+
+
+def formatar_previsao(res, agora):
+    estados = {
+        "maquina_sem_modelo": "Máquina fora do treino",
+        "sem_telemetria_recente": "Sem telemetria recente",
+        "alarme_ja_ativo": "Não se aplica: alarme ativo",
+        "estado_de_alarme_desconhecido": "Estado de alarme desconhecido",
+        "sem_wo_ativa": "Sem WO ativa",
+        "wo_sem_inicio_registrado": "WO sem horário de início",
+        "historico_insuficiente": "Histórico insuficiente",
+        "sem_sinais_do_modelo": "Sinais do modelo indisponíveis",
+    }
+    if res["estado"] != "previsto":
+        return estados.get(res["estado"], "Indisponível"), False
+    limite = datetime.fromisoformat(res["horizonte_ate"])
+    if limite <= agora:
+        return "Previsão expirada", False
+    rotulo = "ALERTA" if res["alerta"] else "Sem alerta"
+    return f"{rotulo} · {res['score']:.0%} · até {limite:%H:%M:%S}", res["alerta"]
+
+
 class ProductionApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -508,10 +675,12 @@ class ProductionApp(tk.Tk):
         self.sync_lock = threading.Lock()
         self.busy = False
         self.last_snapshot: list[dict[str, Any]] = []
+        self.ultima_previsao = None
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(150, self._drain_events)
         self.after(500, self._start_monitor)
+        self.after(500, self._start_previsoes)
 
     def _build_ui(self) -> None:
         style = ttk.Style(self)
@@ -536,7 +705,13 @@ class ProductionApp(tk.Tk):
         ttk.Button(top, text="Atualizar agora", command=self._request_refresh).pack(side="right")
 
         columns = ("wo", "mo", "machine", "product", "qty", "status", "approved", "scrap")
-        self.tree = ttk.Treeview(root, columns=columns, show="headings", selectmode="browse")
+        abas = ttk.Notebook(root)
+        abas.pack(fill="both", expand=True)
+        producao = ttk.Frame(abas, padding=6)
+        previsoes = ttk.Frame(abas, padding=6)
+        abas.add(producao, text="Ordens de produção")
+        abas.add(previsoes, text="Alertas de alarme e refugo")
+        self.tree = ttk.Treeview(producao, columns=columns, show="headings", selectmode="browse")
         headings = {"wo": "Ordem (WO)", "mo": "Produção (MO)", "machine": "Máquina",
                     "product": "Produto", "qty": "Quantidade", "status": "Status",
                     "approved": "Aprovadas", "scrap": "Refugos"}
@@ -545,11 +720,39 @@ class ProductionApp(tk.Tk):
         for col in columns:
             self.tree.heading(col, text=headings[col])
             self.tree.column(col, width=widths[col], anchor="center")
-        scroll = ttk.Scrollbar(root, orient="vertical", command=self.tree.yview)
+        scroll = ttk.Scrollbar(producao, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         self.tree.tag_configure("error", foreground="#b42318")
+        ttk.Label(
+            previsoes,
+            text="Alarme: risco por máquina. Refugo: risco na WO ativa, até o horário exibido ou o fim da WO.",
+            padding=(0, 4), wraplength=800,
+        ).pack(anchor="w")
+        self.previsao_status = tk.StringVar(value="Lendo telemetria e modelos…")
+        ttk.Label(previsoes, textvariable=self.previsao_status, padding=(0, 4), wraplength=800).pack(anchor="w")
+        tabela = ttk.Frame(previsoes)
+        tabela.pack(fill="both", expand=True)
+        self.riscos = ttk.Treeview(tabela, columns=("maq", "wo", "estado", "alarme", "refugo", "hora"), show="headings", selectmode="none")
+        for indice, (titulo, largura) in enumerate(zip(
+            ("Máquina", "WO ativa", "Alarme observado", "Previsão de alarme", "Previsão de refugo", "Leitura"),
+            (90, 110, 150, 235, 235, 90),
+        )):
+            coluna = self.riscos["columns"][indice]
+            self.riscos.heading(coluna, text=titulo)
+            self.riscos.column(coluna, width=largura, minwidth=65, anchor="center")
+        scroll_risco = ttk.Scrollbar(tabela, orient="vertical", command=self.riscos.yview)
+        self.riscos.configure(yscrollcommand=scroll_risco.set)
+        self.riscos.pack(side="left", fill="both", expand=True)
+        scroll_risco.pack(side="right", fill="y")
+        self.riscos.tag_configure("alarme", background="#FEE4E2", foreground="#7A271A")
+        self.riscos.tag_configure("risco", background="#FEF0C7", foreground="#7A2E0E")
+        ttk.Label(
+            previsoes, text="O percentual é o escore do modelo. O alerta não aciona a máquina.",
+            padding=(0, 4),
+        ).pack(anchor="w")
+
         footer = ttk.Frame(self)
         footer.pack(fill="x", side="bottom")
         self.status_var = tk.StringVar(value="Conectando às fontes de dados…")
@@ -598,6 +801,20 @@ class ProductionApp(tk.Tk):
                 self.stop_event.wait(POLL_SECONDS)
         threading.Thread(target=monitor, daemon=True).start()
 
+    def _start_previsoes(self) -> None:
+        previsoes = Previsoes()
+
+        def monitor():
+            while not self.stop_event.is_set():
+                try:
+                    linhas, status = previsoes.coletar()
+                except Exception as exc:
+                    linhas, status = [], f"Previsões indisponíveis: {exc}"
+                self.events.put(("previsoes", (linhas, status, monotonic())))
+                self.stop_event.wait(POLL_SECONDS)
+
+        threading.Thread(target=monitor, daemon=True).start()
+
     def _sync_orders(self) -> None:
         def sync():
             with self.sync_lock:
@@ -631,6 +848,12 @@ class ProductionApp(tk.Tk):
                     else:
                         self.status_var.set(f"{value} ordens consultadas e sincronizadas no MySQL.")
                     self.clock_var.set(f"Atualizado {datetime.now().strftime('%H:%M:%S')}")
+                elif event == "previsoes":
+                    linhas, status, self.ultima_previsao = data
+                    self.riscos.delete(*self.riscos.get_children())
+                    for valores, tag in linhas:
+                        self.riscos.insert("", "end", values=valores, tags=(tag,) if tag else ())
+                    self.previsao_status.set(status)
                 elif event == "monitor_error":
                     self.status_var.set(f"Monitoramento: {data}")
                 elif event == "error":
@@ -639,6 +862,10 @@ class ProductionApp(tk.Tk):
                     self.status_var.set(f"{label}: {detail}")
         except queue.Empty:
             pass
+        if self.ultima_previsao is not None and monotonic() - self.ultima_previsao > 2 * POLL_SECONDS + 1:
+            self.riscos.delete(*self.riscos.get_children())
+            self.previsao_status.set("Sem atualização recente. Aguardando nova leitura do banco.")
+            self.ultima_previsao = None
         self.after(150, self._drain_events)
 
     def _render(self, rows: list[dict[str, Any]]) -> None:
